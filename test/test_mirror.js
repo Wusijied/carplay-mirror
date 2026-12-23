@@ -296,10 +296,77 @@ assert.strictEqual(m.gateFront({ value: 'PROJECTED' }), true);
 assert.strictEqual(m.gateFront({ owner: 'NATIVE' }), false);
 assert.strictEqual(m.gateFront({ x: 1 }), null);
 assert.strictEqual(m.gateFront(null), null);
-var dock = Buffer.alloc(1920 * 720 * 4); // black frame + saturated icon blobs in dock
-for (var yy = 100; yy < 600; yy += 120) for (var xx = 40; xx < 100; xx++) for (var y2 = yy; y2 < yy + 50; y2++) {
-    var ii = (y2 * 1920 + xx) * 4; dock[ii] = 0; dock[ii + 1] = 200; dock[ii + 2] = 255;
+console.log('gate tests passed');
+
+// 0.4.6 strict foreground verdict: CarPlay dock vs BMW native pages.
+// CarPlay home/nav: dark dock, saturated icon stack x40..100 in >=3 bands,
+// bright time/status at dock top, content right of dock.
+function carplayFrame(content) {
+    var rects = [[0, 0, 140, 720, [12, 12, 16]], // dock column stays near-black
+                 [28, 18, 84, 34, [245, 245, 245]], [36, 58, 68, 22, [235, 235, 235]]]; // time/status
+    var cols = [[40, 200, 80], [245, 245, 245], [60, 170, 90], [240, 120, 160], [50, 160, 240]];
+    for (var b = 0; b < 5; b++) rects.push([40, 120 + b * 118, 60, 60, cols[b]]);
+    return synthFrame(content, rects);
 }
-assert.strictEqual(m.dockLikely({ width: 1920, height: 720, data: dock }), true);
-assert.strictEqual(m.dockLikely({ width: 1920, height: 720, data: Buffer.alloc(1920 * 720 * 4) }), false);
-console.log('gate/dock tests passed');
+var cpHome = carplayFrame([18, 34, 86]);
+assert.strictEqual(m.frontVerdict(cpHome), 'carplay', 'CarPlay home ' + JSON.stringify(m.dockFeatures(cpHome)));
+var cpNav = carplayFrame([225, 228, 220]);
+assert.strictEqual(m.frontVerdict(cpNav), 'carplay', 'CarPlay nav (light map) ' + JSON.stringify(m.dockFeatures(cpNav)));
+assert.strictEqual(m.dockLikely(cpHome), true);
+// BMW native settings: dark page, monochrome left rail, header separator
+// line spanning the width, setting rows — the 0.4.5 false-mirror page
+var bmwSettings = synthFrame([16, 20, 28], [
+    [40, 28, 60, 44, [240, 240, 240]],            // home icon
+    [200, 24, 300, 40, [235, 235, 235]],          // title text block
+    [0, 96, 1920, 4, [150, 155, 165]],            // header separator line
+    [300, 150, 1500, 70, [34, 40, 52]], [300, 260, 1500, 70, [34, 40, 52]],
+    [300, 370, 1500, 70, [34, 40, 52]], [300, 480, 1500, 70, [34, 40, 52]],
+    [1100, 165, 240, 40, [70, 150, 235]]          // blue toggle (right side, not dock)
+]);
+assert.strictEqual(m.frontVerdict(bmwSettings), 'native', 'BMW settings vetoed ' + JSON.stringify(m.dockFeatures(bmwSettings)));
+assert.strictEqual(m.dockLikely(bmwSettings), false);
+// BMW native menu: dark tiles + blue highlights, no saturated dock stack
+var bmwMenu = synthFrame([14, 18, 26], [
+    [40, 28, 60, 44, [240, 240, 240]],
+    [0, 96, 1920, 4, [150, 155, 165]],
+    [260, 150, 420, 240, [30, 44, 70]], [720, 150, 420, 240, [26, 34, 50]],
+    [1180, 150, 420, 240, [26, 34, 50]], [260, 430, 420, 240, [26, 34, 50]],
+    [720, 430, 420, 240, [30, 44, 70]]
+]);
+assert.strictEqual(m.frontVerdict(bmwMenu), 'native', 'BMW menu vetoed');
+// saturated blobs but only one band / no time zone: unsure, never shows
+var weakDock = synthFrame([20, 24, 34], [[40, 300, 60, 60, [40, 200, 80]]]);
+assert.notStrictEqual(m.frontVerdict(weakDock), 'carplay', 'weak signature does not show');
+assert.strictEqual(m.dockLikely({ width: W, height: H, data: Buffer.alloc(W * H * 4) }), false, 'black frame hides');
+// frontGate hysteresis: slow in (4), fast out (3 misses, native double),
+// boundary alternation never flickers either way
+var fg = null, ft = 200000;
+for (var e = 0; e < 3; e++) fg = m.frontGate(fg, 'carplay', ft + e * 700);
+assert.strictEqual(fg.shown, false, 'three probes do not enter');
+fg = m.frontGate(fg, 'unsure', ft + 2100);
+for (var e2 = 0; e2 < 3; e2++) fg = m.frontGate(fg, 'carplay', ft + 2800 + e2 * 700);
+assert.strictEqual(fg.shown, false, 'unsure resets entry streak');
+fg = m.frontGate(fg, 'carplay', ft + 4900);
+assert.strictEqual(fg.shown, true, 'four consecutive carplay probes enter');
+// alternating boundary frames while shown: no flicker off
+for (var a = 0; a < 20; a++) fg = m.frontGate(fg, a % 2 ? 'unsure' : 'carplay', ft + 6000 + a * 200);
+assert.strictEqual(fg.shown, true, 'alternating boundary does not flicker');
+fg = m.frontGate(fg, 'carplay', ft + 10500); // clear accumulated miss
+// native page appears: hides fast after min hold (2 native frames = 4 miss)
+fg = m.frontGate(fg, 'native', ft + 11000);
+assert.strictEqual(fg.shown, true, 'one native frame held by hysteresis');
+fg = m.frontGate(fg, 'native', ft + 11200);
+assert.strictEqual(fg.shown, false, 'sustained native hides');
+// unsure sustained also hides, slower
+fg = null;
+for (var e3 = 0; e3 < 4; e3++) fg = m.frontGate(fg, 'carplay', ft + 20000 + e3 * 700);
+assert.strictEqual(fg.shown, true);
+fg = m.frontGate(fg, 'unsure', ft + 24000); fg = m.frontGate(fg, 'unsure', ft + 24200);
+assert.strictEqual(fg.shown, true, 'two unsure frames hold');
+fg = m.frontGate(fg, 'unsure', ft + 24400);
+assert.strictEqual(fg.shown, false, 'three unsure frames hide');
+// main wiring: fallback armed only after gate silence, fresh NATIVE wins
+var src6 = require('fs').readFileSync(__dirname + '/../native/carplay-mirror/mirror.js', 'utf8');
+assert.ok(src6.indexOf('fallbackArmed') >= 0 && src6.indexOf('25000') >= 0, 'fallback gate-silence arming');
+assert.ok(src6.indexOf("frontSource: frontSource()") >= 0, 'diag front source');
+console.log('0.4.6 foreground verdict/hysteresis tests passed');

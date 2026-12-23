@@ -512,22 +512,88 @@ function gateFront(v) {
     if (typeof o === 'string' && /NATIVE/.test(o)) return false;
     return null;
 }
-/* Foreground fallback (0.4.4): if the SOME/IP gate sticks at NATIVE (event
- * missed/unparsed after returning from the settings app), the capture itself
- * tells: CarPlay's dock column (x<140) is near-black with a few saturated
- * app-icon blobs; BMW native screens are dark too but their left rail is
- * mostly monochrome. Require dark>55% AND saturated>1.5% of dock samples.
- * Only used while gate says NATIVE; a real gate event overrides at once. */
-function dockLikely(img) {
-    var data = img.data, W = img.width, dark = 0, sat = 0, n = 0;
-    for (var y = 30; y < 700; y += 14) for (var x = 12; x < 132; x += 12) {
+/* Foreground fallback (0.4.4, tightened 0.4.6): if the SOME/IP gate sticks
+ * at NATIVE (event missed/unparsed), the capture itself tells — but 0.4.4's
+ * loose signature (dark dock + any saturated samples) also matched BMW
+ * native pages, mirroring the whole head-unit UI, flickering at the
+ * boundary. Now multi-feature, ALL required for 'carplay':
+ *  (1) dock column x<140 mostly near-black;
+ *  (2) saturated icon blobs confined to the icon column x25..115, spread
+ *      over >=3 vertical bands (CarPlay dock icon stack; BMW left rail is
+ *      monochrome/blue and does not stack saturated icons);
+ *  (3) bright time/status samples in the dock top zone;
+ *  (4) no BMW native signature: a light low-saturation header separator
+ *      line spanning most of the width at y75..125 (native menu/settings
+ *      header underline) vetoes outright.
+ * Anything short of that is 'native' (veto/strong native) or 'unsure';
+ * unsure never shows. Gate events outrank this entirely: the fallback only
+ * arms after the gate has been silent a long time (see main), so a fresh
+ * gate NATIVE can never be overridden by capture guessing. */
+function dockFeatures(img) {
+    var data = img.data, W = img.width;
+    function px(x, y) {
         var i = (y * W + x) * 4, b = data[i], g = data[i + 1], r = data[i + 2];
-        var lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        if (lum < 70) dark++;
-        if (Math.max(r, g, b) - Math.min(r, g, b) > 90 && lum > 50) sat++;
-        n++;
+        return { lum: 0.299 * r + 0.587 * g + 0.114 * b, sat: Math.max(r, g, b) - Math.min(r, g, b) };
     }
-    return dark / n > 0.55 && sat / n > 0.015;
+    var dark = 0, n = 0, iconSat = 0, dockSat = 0, topBright = 0, topN = 0;
+    var bands = [0, 0, 0, 0, 0, 0], bandN = [0, 0, 0, 0, 0, 0];
+    for (var y = 16; y < 712; y += 12) for (var x = 10; x < 138; x += 10) {
+        var p = px(x, y);
+        if (p.lum < 70) dark++;
+        n++;
+        if (p.sat > 90 && p.lum > 50) {
+            dockSat++;
+            if (x >= 25 && x <= 115) {
+                iconSat++;
+                if (y >= 100) { var bd = Math.min(5, Math.floor((y - 100) / 102)); bands[bd]++; }
+            }
+        }
+        if (y < 92) { topN++; if (p.lum > 140) topBright++; }
+    }
+    for (var by = 100; by < 712; by += 12) bandN[Math.min(5, Math.floor((by - 100) / 102))] += 9; // x samples in icon column per row
+    var iconBands = 0;
+    for (var bi = 0; bi < 6; bi++) if (bandN[bi] && bands[bi] / bandN[bi] > 0.04) iconBands++;
+    // BMW native header separator: light, low-sat row spanning x300..1800
+    var headerLine = 0;
+    for (var hy = 75; hy <= 125; hy += 5) {
+        var hit = 0, hn = 0;
+        for (var hx = 300; hx <= 1800; hx += 25) {
+            var hp = px(hx, hy);
+            if (hp.lum > 90 && hp.lum < 200 && hp.sat < 45) hit++;
+            hn++;
+        }
+        if (hit / hn > headerLine) headerLine = hit / hn;
+    }
+    return { dark: dark / n, iconBands: iconBands,
+             iconShare: dockSat ? iconSat / dockSat : 0,
+             topBright: topN ? topBright / topN : 0,
+             headerLine: headerLine };
+}
+function frontVerdict(img) {
+    var f = dockFeatures(img);
+    if (f.headerLine > 0.65) return 'native';            // BMW header underline: never CarPlay
+    var carplay = f.dark > 0.62 && f.iconBands >= 3 &&
+                  f.iconShare > 0.75 && f.topBright > 0.02 && f.topBright < 0.45;
+    if (carplay) return 'carplay';
+    if (f.iconBands <= 1 && f.dark > 0.4) return 'native'; // monochrome left rail
+    return 'unsure';
+}
+function dockLikely(img) { return frontVerdict(img) === 'carplay'; }
+/* Fallback show/hide hysteresis (0.4.6): slow in, fast out. Enter needs 4
+ * consecutive 'carplay' probes; once shown, 3 consecutive non-carplay
+ * frames hide (native verdicts count double), after a 1.5 s minimum hold
+ * so a single boundary frame cannot flicker. Unsure never enters. */
+function frontGate(state, verdict, now) {
+    state = state || { shown: false, streak: 0, miss: 0, since: 0 };
+    if (!state.shown) {
+        state.streak = verdict === 'carplay' ? state.streak + 1 : 0;
+        if (state.streak >= 4) { state.shown = true; state.streak = 0; state.miss = 0; state.since = now; }
+        return state;
+    }
+    if (verdict === 'carplay') { state.miss = 0; return state; }
+    state.miss += verdict === 'native' ? 2 : 1;
+    if (state.miss >= 3 && now - state.since >= 1500) { state.shown = false; state.miss = 0; state.streak = 0; }
+    return state;
 }
 
 /* ---- CarPlay gate (SOME/IP CarPlayManager.onScreenChange) ---- */
@@ -638,9 +704,19 @@ function main() {
     var diag = { mapFrames: 0, hudFrames: 0, layerStates: {}, refused: null, refusedCount: 0, hostEvent: null, rebuilds: 0, statusAt: 0, lastFrameAt: 0 };
     var hudIdx = 0, hudLayer = null, hudAtlas = null, hudScratch = {}, hudShown = null, hudErrors = 0, hudDisabled = false, hudTick = 0, hudNav = null;
     var hosted = false, hostedSince = 0, lastHostRetry = 0, lastRefusedRebuild = 0;
-    var fallbackFront = false, dockStreak = 0, dockMiss = 0;
+    var fallbackFront = false, frontState = null, toolStartAt = Date.now();
     function effFront() { return gate.front || fallbackFront; }
-    var gate = startGate(log, function (front) { log('screenOwner -> ' + (front ? 'PROJECTED (mirror)' : 'NATIVE (hide)')); if (!front) { hosted = false; } fallbackFront = false; dockStreak = 0; dockMiss = 0; writeStatus(); });
+    function frontSource() { return gate.front ? 'gate' : (fallbackFront ? 'fallback' : 'none'); }
+    /* Fallback arms only when the gate cannot be trusted to speak: gate
+     * unavailable, or no gate event for 25 s (never, or long silent). A
+     * fresh gate NATIVE always wins — capture guessing must never mirror
+     * BMW native pages over an explicit gate verdict (0.4.5 bug). */
+    function fallbackArmed() {
+        if (gate.front) return false;
+        if (!gate.ok) return Date.now() - toolStartAt > 10000;
+        return Date.now() - Math.max(gate.lastAt, toolStartAt) > 25000;
+    }
+    var gate = startGate(log, function (front) { log('screenOwner -> ' + (front ? 'PROJECTED (mirror)' : 'NATIVE (hide)')); if (!front) { hosted = false; } fallbackFront = false; frontState = null; writeStatus(); });
     function writeStatus() {
 mkdirp(path.dirname(STATUS_PATH));
         var showing = enabled && effFront() && target === 'map'; // showing never waits for hosted: theme opens hole on showing+hosted, hosted lands via host event; gating showing on hosted would deadlock
@@ -784,7 +860,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.5', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.6', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {
@@ -807,7 +883,9 @@ mkdirp(path.dirname(STATUS_PATH));
         if (!cr || !enabled || busy) { applyVisible(false); if (hudLayer && hudShown) { hudShown = false; cr.set(hudLayer.ref, { visible: false }); } setTimeout(tick, 300); return; }
         if (!effFront()) {
             applyVisible(false); if (hudLayer && hudShown) { hudShown = false; cr.set(hudLayer.ref, { visible: false }); }
-            // probe 1/s: gate may be stuck at NATIVE; dock signature = CarPlay actually foreground
+            // probe ~1/s, but only when fallback is armed (gate silent long):
+            // a fresh gate NATIVE is trusted, native pages are never probed in
+            if (!fallbackArmed()) { setTimeout(tick, 700); return; }
             busy = true;
             var penv = Object.assign({}, process.env, { WAYLAND_DISPLAY: 'wayland-0', XDG_RUNTIME_DIR: '/run/wayland' });
             execFile('winston-grabber', ['-s', 'center', '-n', '1', tmp], { env: penv, timeout: 6000 }, function (perr) {
@@ -815,9 +893,10 @@ mkdirp(path.dirname(STATUS_PATH));
                 if (!perr) {
                     try {
                         var pimg = { width: 1920, height: 720, bgr: true, data: fs.readFileSync(tmp) };
-                        if (pimg.data.length >= 1920 * 720 * 4 && dockLikely(pimg)) {
-                            if (++dockStreak >= 2 && !fallbackFront) { fallbackFront = true; dockMiss = 0; log('gate fallback: CarPlay dock in capture, mirroring (gate events=' + gate.events + ' raw=' + gate.raw + ')'); writeStatus(); }
-                        } else dockStreak = 0;
+                        if (pimg.data.length >= 1920 * 720 * 4) {
+                            frontState = frontGate(frontState, frontVerdict(pimg), Date.now());
+                            if (frontState.shown && !fallbackFront) { fallbackFront = true; log('gate fallback: strict CarPlay dock signature x4, mirroring (gate events=' + gate.events + ' raw=' + gate.raw + ')'); writeStatus(); }
+                        }
                     } catch (e) {}
                 }
                 setTimeout(tick, 700);
@@ -833,8 +912,17 @@ mkdirp(path.dirname(STATUS_PATH));
                 var img = { width: 1920, height: 720, bgr: true, data: fs.readFileSync(tmp) };
                 if (img.data.length < 1920 * 720 * 4) throw new Error('short capture ' + img.data.length);
                 if (fallbackFront && !gate.front) {
-                    if (dockLikely(img)) dockMiss = 0;
-                    else if (++dockMiss >= 18) { fallbackFront = false; dockStreak = 0; log('gate fallback: dock gone, hiding'); writeStatus(); }
+                    // verify every frame while fallback-shown: native/unsure
+                    // hides fast (3 misses, native counts double) so a BMW
+                    // page is never left mirrored; gate PROJECTED skips this
+                    frontState = frontGate(frontState, frontVerdict(img), Date.now());
+                    if (!frontState.shown) {
+                        fallbackFront = false; hosted = false;
+                        log('gate fallback: CarPlay signature lost, hiding');
+                        writeStatus(); applyVisible(false);
+                        if (hudLayer && hudShown) { hudShown = false; cr.set(hudLayer.ref, { visible: false }); }
+                        setTimeout(tick, 300); return;
+                    }
                 }
                 applyVisible(true);
                 diag.lastFrameAt = Date.now();
@@ -873,4 +961,4 @@ mkdirp(path.dirname(STATUS_PATH));
 }
 
 if (require.main === module) main();
-module.exports = { gateFront: gateFront, dockLikely: dockLikely, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, navFeatures: navFeatures, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };
+module.exports = { gateFront: gateFront, dockLikely: dockLikely, dockFeatures: dockFeatures, frontVerdict: frontVerdict, frontGate: frontGate, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, navFeatures: navFeatures, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };
