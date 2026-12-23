@@ -15,6 +15,10 @@
  * HUD (0.3.0): target 'hud' (800x480 slot 0x323) gets only the map + turn
  * card crops composited on black (HUD black = transparent), never the whole
  * interface. See hudConfig/navLikely below.
+ * Sidebar (0.3.1): the CarPlay dock/status sidebar is cropped off the left
+ * of the capture before scaling (default 140 px, sidebar:width:N to tune,
+ * sidebar:on keeps it). The base project's Dashboard crop starts at x=140
+ * on the same 1920x720 capture, i.e. content begins right of the dock.
  * Gate: CarPlayManager.onScreenChange (SOME/IP); mirror only while PROJECTED,
  * hide every layer otherwise so the stock cluster returns. No layout/format
  * detection: map, music, phone and the app grid all mirror.
@@ -85,31 +89,58 @@ function statusObject(showing, target, hosted) {
     return o;
 }
 
+/* CarPlay sidebar (dock/status bar) crop. Default: crop 140 px off the
+ * left (base project Dashboard crop starts x=140 on 1920x720 capture).
+ * sidebar:off = crop it (default), sidebar:on = keep, sidebar:width:N. */
+var SIDEBAR_DEFAULT_W = 140;
+function sidebarDefaults() { return { crop: true, width: SIDEBAR_DEFAULT_W }; }
+function contentRect(sidebar) {
+    var sb = sidebar || sidebarDefaults();
+    var x = sb.crop ? Math.max(0, Math.min(480, sb.width | 0)) : 0;
+    return { sx: x, sy: 0, sw: PANEL_W - x, sh: PANEL_H };
+}
+
 /* Display geometry per fit mode. Returns list of {dx,dy,dw,dh, sx,sy,sw,sh}
- * display rect on the 1920x720 panel + source rect in the 1920x720 capture. */
-function geometry(mode, target) {
+ * display rect + source rect in the 1920x720 capture. Source is first
+ * cropped to the content rect (sidebar removed), then fit:
+ *  map crop (fill): centre-crop content to slot aspect. With sidebar off
+ *    content is 1780x720, source 1632x720 at sx=214 (content sides -74 px
+ *    each), scale 0.667 unchanged, sidebar and 74 px right edge gone.
+ *  map contain: content 1780x720 -> 1088x440, scale 0.611 (was 0.567,
+ *    +7.8% linear) because the dock no longer eats slot width.
+ *  panel contain: content fit above bottom strip, 1582x640.
+ *  panel crop: content centre-cropped vertically to panel aspect
+ *    (1780x668), bottom strip split around the gear window. */
+function geometry(mode, target, sidebar) {
+    var c = contentRect(sidebar);
     if (target === 'map') {
         if (mode === 'crop') {
-            // fill the slot: centre-crop capture to slot aspect 1088:480
-            var sw = Math.round(PANEL_H * MAP_W / MAP_H); // 1632, sides -15%
-            return [{ dx: 0, dy: 0, dw: MAP_W, dh: MAP_H, sx: Math.round((PANEL_W - sw) / 2), sy: 0, sw: sw, sh: PANEL_H }];
+            var sw = Math.min(c.sw, Math.round(c.sh * MAP_W / MAP_H));
+            var sh = Math.round(sw * MAP_H / MAP_W);
+            return [{ dx: 0, dy: 0, dw: MAP_W, dh: MAP_H,
+                sx: c.sx + Math.round((c.sw - sw) / 2), sy: Math.round((c.sh - sh) / 2), sw: sw, sh: sh }];
         }
-        var dh = Math.round(MAP_W * 720 / 1920); // 408
-        return [{ dx: 0, dy: Math.round((MAP_H - dh) / 2), dw: MAP_W, dh: dh, sx: 0, sy: 0, sw: PANEL_W, sh: PANEL_H }];
+        var scale = Math.min(MAP_W / c.sw, MAP_H / c.sh);
+        var dw = Math.round(c.sw * scale), dh = Math.round(c.sh * scale);
+        return [{ dx: Math.round((MAP_W - dw) / 2), dy: Math.round((MAP_H - dh) / 2), dw: dw, dh: dh, sx: c.sx, sy: 0, sw: c.sw, sh: c.sh }];
     }
     if (mode === 'crop') {
-        // Fill the panel; source is the whole capture (same 1920x720), but the
-        // bottom strip is split around the gear window.
+        var psh = Math.min(c.sh, Math.round(c.sw * PANEL_H / PANEL_W));
+        var psy = Math.round((c.sh - psh) / 2);
+        function seg(dx, dy, dw2, dh2) {
+            return { dx: dx, dy: dy, dw: dw2, dh: dh2,
+                sx: c.sx + Math.round(dx * c.sw / PANEL_W), sy: psy + Math.round(dy * psh / PANEL_H),
+                sw: Math.round(dw2 * c.sw / PANEL_W), sh: Math.round(dh2 * psh / PANEL_H) };
+        }
         return [
-            { dx: 0, dy: 0, dw: PANEL_W, dh: GEAR.y0, sx: 0, sy: 0, sw: PANEL_W, sh: GEAR.y0 },
-            { dx: 0, dy: GEAR.y0, dw: GEAR.x0, dh: PANEL_H - GEAR.y0, sx: 0, sy: GEAR.y0, sw: GEAR.x0, sh: PANEL_H - GEAR.y0 },
-            { dx: GEAR.x1, dy: GEAR.y0, dw: PANEL_W - GEAR.x1, dh: PANEL_H - GEAR.y0, sx: GEAR.x1, sy: GEAR.y0, sw: PANEL_W - GEAR.x1, sh: PANEL_H - GEAR.y0 }
+            seg(0, 0, PANEL_W, GEAR.y0),
+            seg(0, GEAR.y0, GEAR.x0, PANEL_H - GEAR.y0),
+            seg(GEAR.x1, GEAR.y0, PANEL_W - GEAR.x1, PANEL_H - GEAR.y0)
         ];
     }
-    // contain (default): whole picture, letterboxed into the visible area
-    // above the bottom strip; nothing cropped, gear window untouched.
-    var dw = 1632, dh = Math.round(dw * 720 / 1920); // 612
-    return [{ dx: Math.round((PANEL_W - dw) / 2), dy: 8, dw: dw, dh: dh, sx: 0, sy: 0, sw: PANEL_W, sh: PANEL_H }];
+    var pscale = Math.min(PANEL_W / c.sw, (GEAR.y0 - 8) / c.sh);
+    var pdw = Math.round(c.sw * pscale), pdh = Math.round(c.sh * pscale);
+    return [{ dx: Math.round((PANEL_W - pdw) / 2), dy: Math.round((GEAR.y0 - pdh) / 2), dw: pdw, dh: pdh, sx: c.sx, sy: 0, sw: c.sw, sh: c.sh }];
 }
 
 /* Per-layer video size: scale the ladder frame by the layer's share of the
@@ -225,6 +256,7 @@ function hudDefaults() {
     return {
         on: true, auto: true, sizePct: 100, dx: 0, dy: 0,
         black: 48,            // luma at/below this crushes to pure black; 0 = off
+        sidebarCrop: true, sidebarWidth: SIDEBAR_DEFAULT_W,
         turn: { sx: 130, sy: 24, sw: 520, sh: 300 },
         map: { sx: 700, sy: 0, sw: 1120, sh: 720 }
     };
@@ -252,6 +284,15 @@ function hudGeometry(cfg) {
     });
     return { turn: turn, map: map };
 }
+/* Effective HUD crop rect: when the sidebar is cropped, HUD crops must not
+ * include it — shift/clamp the left edge to the content start (default turn
+ * card 130..650 becomes 140..650). Map crop already right of the dock. */
+function hudCropRect(cfg, part) {
+    var r = cfg[part];
+    if (!cfg.sidebarCrop) return { sx: r.sx, sy: r.sy, sw: r.sw, sh: r.sh };
+    var x0 = Math.max(r.sx, Math.max(0, Math.min(480, cfg.sidebarWidth | 0)));
+    return { sx: x0, sy: r.sy, sw: Math.max(40, r.sx + r.sw - x0), sh: r.sh };
+}
 /* Non-navigation hide heuristic: a nav screen has a large dark turn card at
  * the crop rect (Gaode/Apple/Google cards are dark green/black) while music
  * and the app grid are mostly bright or colourful there. Sample the turn
@@ -259,7 +300,7 @@ function hudGeometry(cfg) {
  * Imperfect by design (dark album art can fool it): hud:on forces show,
  * hud:auto re-enables the heuristic, hud:off hides. */
 function navLikely(img, cfg) {
-    var t = cfg.turn, dark = 0, n = 0, data = img.data, W = img.width;
+    var t = hudCropRect(cfg, 'turn'), dark = 0, n = 0, data = img.data, W = img.width;
     for (var gy = 0; gy < 10; gy++) for (var gx = 0; gx < 16; gx++) {
         var x = Math.min(W - 1, t.sx + Math.floor((gx + 0.5) * t.sw / 16));
         var y = Math.min(img.height - 1, t.sy + Math.floor((gy + 0.5) * t.sh / 10));
@@ -297,8 +338,8 @@ function toHUDAtlas(img, cfg, vw, vh, atlas, scratch) {
     atlas.fill(128, vw * vh);
     var geo = hudGeometry(cfg);
     var parts = [
-        { src: cfg.turn, dst: geo.turn },
-        { src: cfg.map, dst: geo.map }
+        { src: hudCropRect(cfg, 'turn'), dst: geo.turn },
+        { src: hudCropRect(cfg, 'map'), dst: geo.map }
     ];
     scratch = scratch || {};
     parts.forEach(function (part, pi) {
@@ -374,7 +415,7 @@ function loadClient(log) {
 
 function main() {
     var args = process.argv.slice(2);
-    var mode = 'crop', target = 'map', enabled = true;
+    var mode = 'crop', target = 'map', enabled = true, sidebar = sidebarDefaults();
     for (var i = 0; i < args.length; i++) {
         if (args[i] === '--mode') mode = args[++i];
         else if (args[i] === '--target') target = args[++i] === 'panel' ? 'panel' : 'map';
@@ -408,7 +449,7 @@ function main() {
     function buildLayers() {
         layers.forEach(function (l) { try { cr.drop(l.ref); } catch (e) {} });
         layers = []; atlases = [];
-        var geos = geometry(mode, target);
+        var geos = geometry(mode, target, sidebar);
         geos.forEach(function (geo) {
             var vs = layerVideoSize(geo, ladderIdx, target, mode);
             var opts = { target: target, x: geo.dx, y: geo.dy, w: geo.dw, h: geo.dh, vw: vs[0], vh: vs[1], fps: ladderFor(target, mode)[ladderIdx][2] };
@@ -424,7 +465,7 @@ function main() {
             hudLayer = { ref: cr.video({ target: 'hud', x: HUD_WIN.x, y: HUD_WIN.y, w: HUD_WIN.w, h: HUD_WIN.h, vw: hl[0], vh: hl[1], fps: hl[2] }), vw: hl[0], vh: hl[1], fps: hl[2] };
             hudShown = null;
         }
-        log('layers: target=' + target + ' mode=' + mode + ' ladder=' + ladderIdx + ' (' + ladderFor(target, mode)[ladderIdx].join('x@') + 'fps, ~' +
+        log('layers: target=' + target + ' mode=' + mode + ' sidebar=' + (sidebar.crop ? 'off/' + sidebar.width : 'on') + ' ladder=' + ladderIdx + ' (' + ladderFor(target, mode)[ladderIdx].join('x@') + 'fps, ~' +
             (bytesFor(target, ladderIdx, mode) / 1048576).toFixed(2) + ' MB/s)' + (hudLayer ? ' hud ' + hudLayer.vw + 'x' + hudLayer.vh + '@' + hudLayer.fps + 'fps ~' + (hudBytes(hudIdx) / 1048576).toFixed(2) + ' MB/s' : ' hud off'));
         writeStatus();
     }
@@ -458,6 +499,14 @@ function main() {
                 else if (m.cmd === 'disable') { enabled = false; writeStatus(); }
                 else if (m.cmd === 'mode:contain' || m.cmd === 'mode:crop') { mode = m.cmd.slice(5); ladderIdx = 0; buildLayers(); }
                 else if (m.cmd === 'target:map' || m.cmd === 'target:panel') { target = m.cmd.slice(7); ladderIdx = 0; buildLayers(); }
+                else if (m.cmd.indexOf('sidebar:') === 0) {
+                    var sp = m.cmd.split(':');
+                    if (sp[1] === 'off') sidebar.crop = true;
+                    else if (sp[1] === 'on') sidebar.crop = false;
+                    else if (sp[1] === 'width') sidebar.width = Math.max(0, Math.min(480, parseInt(sp[2], 10) || SIDEBAR_DEFAULT_W));
+                    hudCfg.sidebarCrop = sidebar.crop; hudCfg.sidebarWidth = sidebar.width;
+                    buildLayers();
+                }
                 else if (m.cmd.indexOf('hud:') === 0) {
                     var hp = m.cmd.split(':');
                     if (hp[1] === 'on') { hudCfg.on = true; hudCfg.auto = false; hudDisabled = false; hudErrors = 0; }
@@ -472,7 +521,7 @@ function main() {
                     }
                     buildLayers();
                 }
-                sock.write(JSON.stringify({ enabled: enabled, mode: mode, target: target, front: gate.front, hosted: hosted, ladder: ladderIdx, hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, black: hudCfg.black, ladder: hudIdx } }) + '\n');
+                sock.write(JSON.stringify({ enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: gate.front, hosted: hosted, ladder: ladderIdx, hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, black: hudCfg.black, ladder: hudIdx } }) + '\n');
             });
         });
     }).listen(CTL_SOCK);
@@ -533,4 +582,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H };
+module.exports = { sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H };

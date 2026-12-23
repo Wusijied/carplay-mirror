@@ -3,12 +3,12 @@ var assert = require('assert');
 var m = require('../native/carplay-mirror/mirror.js');
 
 // geometry: contain never touches gear window / bottom strip
-var g = m.geometry('contain');
+var g = m.geometry('contain', 'panel', { crop: false, width: 140 });
 assert.strictEqual(g.length, 1);
 assert.ok(g[0].dy + g[0].dh <= m.GEAR.y0, 'contain ends above bottom strip');
 assert.strictEqual(g[0].sw, 1920); assert.strictEqual(g[0].sh, 720);
 // crop: three layers, none covering gear window
-g = m.geometry('crop');
+g = m.geometry('crop', 'panel', { crop: false, width: 140 });
 assert.strictEqual(g.length, 3);
 g.forEach(function (r) {
     var coversGear = r.dx < m.GEAR.x1 && r.dx + r.dw > m.GEAR.x0 && r.dy + r.dh > m.GEAR.y0;
@@ -21,7 +21,7 @@ for (var i = 1; i < m.LADDER.length; i++) assert.ok(m.ladderBytes(i) <= m.ladder
 var W = 1920, H = 720, data = Buffer.alloc(W * H * 4);
 for (var p = 0; p < W * H; p++) { data[p * 4] = 0; data[p * 4 + 1] = 0; data[p * 4 + 2] = 255; data[p * 4 + 3] = 255; }
 var img = { width: W, height: H, bgr: true, data: data };
-var geo = m.geometry('contain')[0];
+var geo = m.geometry('contain', 'panel', { crop: false, width: 140 })[0];
 var vs = m.layerVideoSize(geo, 0);
 var atlas = m.toYUVAtlas(img, geo, vs[0], vs[1], null);
 assert.strictEqual(atlas.length, vs[0] * vs[1] * 1.5);
@@ -37,7 +37,7 @@ console.log('convert ' + vs[0] + 'x' + vs[1] + ': ' + ((Date.now() - t0) / N).to
 console.log('all tests passed');
 
 // map target (default): whole screen contain-fit into 1088x480 slot
-g = m.geometry('contain', 'map');
+g = m.geometry('contain', 'map', { crop: false, width: 140 });
 assert.strictEqual(g.length, 1);
 assert.strictEqual(g[0].dw, 1088); assert.strictEqual(g[0].dh, 408);
 assert.strictEqual(g[0].dx, 0); assert.strictEqual(g[0].dy, 36);
@@ -55,12 +55,12 @@ assert.deepStrictEqual(m.statusObject(false, 'map', false), { state: 'idle', tar
 console.log('map-target tests passed');
 
 // map fill mode (default): centre-crop to slot aspect, fills 1088x480
-g = m.geometry('crop', 'map');
+g = m.geometry('crop', 'map', { crop: false, width: 140 });
 assert.strictEqual(g.length, 1);
 assert.strictEqual(g[0].dw, 1088); assert.strictEqual(g[0].dh, 480);
 assert.strictEqual(g[0].dx, 0); assert.strictEqual(g[0].dy, 0);
 assert.strictEqual(g[0].sw, 1632); assert.strictEqual(g[0].sh, 720);
-assert.strictEqual(g[0].sx, 144); // (1920-1632)/2, sides -15%
+assert.strictEqual(g[0].sx, 144); // sidebar kept: (1920-1632)/2, sides -15%
 assert.deepStrictEqual(m.layerVideoSize(g[0], 0, 'map', 'crop'), [1088, 480]);
 assert.ok(Math.abs(m.mapLadderBytes(0, 'crop') / 1048576 - 4.49) < 0.05, 'fill top ' + m.mapLadderBytes(0, 'crop'));
 assert.ok(m.mapLadderBytes(0, 'crop') < 5.0 * 1048576, 'fill under ceiling with headroom');
@@ -69,7 +69,7 @@ for (var q = 1; q < m.MAP_FILL_LADDER.length; q++) assert.ok(m.mapLadderBytes(q,
 var data2 = Buffer.alloc(W * H * 4);
 for (var yy = 0; yy < H; yy++) for (var xx = 0; xx < W; xx++) { var v = xx < W / 2 ? 0 : 255, ii = (yy * W + xx) * 4; data2[ii] = data2[ii + 1] = data2[ii + 2] = v; data2[ii + 3] = 255; }
 var img2 = { width: W, height: H, bgr: true, data: data2 };
-var fgeo = m.geometry('crop', 'map')[0];
+var fgeo = m.geometry('crop', 'map', { crop: false, width: 140 })[0];
 var fatlas = m.toYUVAtlas(img2, fgeo, 1088, 480, null);
 var midRow = 240 * 1088;
 assert.ok(fatlas[midRow + 100] < 10, 'left black Y=' + fatlas[midRow + 100]);
@@ -125,3 +125,36 @@ var t2 = Date.now(), N3 = 20, hscratch = {};
 for (var k3 = 0; k3 < N3; k3++) hatlas = m.toHUDAtlas(hudImg, hcfg, 448, 224, hatlas, hscratch);
 console.log('hud composite 448x224: ' + ((Date.now() - t2) / N3).toFixed(1) + ' ms/frame (host CPU)');
 console.log('hud tests passed');
+
+// sidebar crop (0.3.1): default crops 140px dock, geometry excludes it
+assert.deepStrictEqual(m.sidebarDefaults(), { crop: true, width: 140 });
+assert.deepStrictEqual(m.contentRect(), { sx: 140, sy: 0, sw: 1780, sh: 720 });
+assert.deepStrictEqual(m.contentRect({ crop: false, width: 140 }), { sx: 0, sy: 0, sw: 1920, sh: 720 });
+g = m.geometry('crop', 'map'); // default: sidebar off
+assert.strictEqual(g[0].sx, 214); assert.strictEqual(g[0].sw, 1632); assert.strictEqual(g[0].sh, 720);
+assert.ok(g[0].sx >= 140 && g[0].sx + g[0].sw <= 1920, 'map fill excludes sidebar');
+g = m.geometry('contain', 'map');
+assert.strictEqual(g[0].sx, 140); assert.strictEqual(g[0].sw, 1780);
+assert.strictEqual(g[0].dw, 1088); assert.strictEqual(g[0].dh, 440); assert.strictEqual(g[0].dy, 20);
+g = m.geometry('contain', 'panel');
+assert.strictEqual(g[0].sx, 140); assert.strictEqual(g[0].sw, 1780);
+assert.ok(g[0].dy + g[0].dh <= m.GEAR.y0, 'panel contain above bottom strip');
+g = m.geometry('crop', 'panel');
+assert.strictEqual(g.length, 3);
+g.forEach(function (r) {
+    assert.ok(r.sx >= 140, 'panel crop source excludes sidebar');
+    var coversGear = r.dx < m.GEAR.x1 && r.dx + r.dw > m.GEAR.x0 && r.dy + r.dh > m.GEAR.y0;
+    assert.ok(!coversGear, 'panel crop must not cover gear window');
+});
+// adjustable width
+g = m.geometry('contain', 'map', { crop: true, width: 200 });
+assert.strictEqual(g[0].sx, 200); assert.strictEqual(g[0].sw, 1720);
+// HUD crops corrected for sidebar: turn card left edge clamped to content
+var hcfg2 = m.hudDefaults();
+assert.deepStrictEqual(m.hudCropRect(hcfg2, 'turn'), { sx: 140, sy: 24, sw: 510, sh: 300 });
+assert.deepStrictEqual(m.hudCropRect(hcfg2, 'map'), { sx: 700, sy: 0, sw: 1120, sh: 720 });
+hcfg2.sidebarCrop = false;
+assert.deepStrictEqual(m.hudCropRect(hcfg2, 'turn'), { sx: 130, sy: 24, sw: 520, sh: 300 });
+// bandwidth unchanged by sidebar crop (same ladders)
+assert.ok(m.mapLadderBytes(0, 'crop') + m.hudBytes(0) < 5.2 * 1048576, 'total under ceiling after sidebar crop');
+console.log('sidebar tests passed');
