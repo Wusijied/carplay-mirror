@@ -333,7 +333,7 @@ function hudDefaults() {
         black: 48,            // luma at/below this crushes to pure black; 0 = off
         brightness: 100,      // HUD luma gain %; applied after crush, black stays 0
         sidebarCrop: true, sidebarWidth: 140,
-        turn: { sx: 130, sy: 24, sw: 520, sh: 300 },
+        turn: { sx: 130, sy: 24, sw: 570, sh: 255 }, // crop clamps to 140..700: contiguous with map crop at x700, no missing road segment at the seam
         map: { sx: 700, sy: 0, sw: 1120, sh: 720 }
     };
 }
@@ -350,8 +350,13 @@ function hudGeometry(cfg) {
         y = Math.max(HUD_WIN.y, Math.min(HUD_WIN.y + HUD_WIN.h - h, y));
         return { dx: x, dy: y, dw: w, dh: h };
     }
-    var turn = place({ x: 0, y: 0, w: 220, h: 150 });
-    var map = place({ x: 230, y: 0, w: 330, h: 240 });
+    // Aspect-true rects (0.4.6 seam fix): turn src 560x255 -> 238x108,
+    // map src 1120x720 -> 330x212; old 220x150 / 330x240 squeezed both
+    // horizontally and left a 10px black gap between the rects (the
+    // vertical seam in-car). Turn now overlaps map by 8px and the
+    // composite feathers that overlap instead of butt-joining.
+    var turn = place({ x: 0, y: 0, w: 238, h: 108 });
+    var map = place({ x: 230, y: 0, w: 330, h: 212 });
     [turn, map].forEach(function (r) {
         // never paint over BMW's speed corner: lift/shrink out of it
         if (r.dx < HUD_BMW.x1 && r.dx + r.dw > HUD_BMW.x0 && r.dy + r.dh > HUD_BMW.y0) {
@@ -468,8 +473,8 @@ function toHUDAtlas(img, cfg, vw, vh, atlas, scratch) {
     atlas.fill(128, vw * vh);
     var geo = hudGeometry(cfg);
     var parts = [
-        { src: hudCropRect(cfg, 'turn'), dst: geo.turn },
-        { src: hudCropRect(cfg, 'map'), dst: geo.map }
+        { src: hudCropRect(cfg, 'map'), dst: geo.map },
+        { src: hudCropRect(cfg, 'turn'), dst: geo.turn, featherRight: 6 } // painted last, right edge alpha-ramped over the map
     ];
     scratch = scratch || {};
     parts.forEach(function (part, pi) {
@@ -481,12 +486,34 @@ function toHUDAtlas(img, cfg, vw, vh, atlas, scratch) {
         var key = 'p' + pi;
         scratch[key] = toYUVAtlas(img, { sx: part.src.sx, sy: part.src.sy, sw: part.src.sw, sh: part.src.sh }, fw, fh, scratch[key]);
         var sub = scratch[key];
-        for (var y = 0; y < fh; y++) sub.copy(atlas, (fy + y) * vw + fx, y * fw, y * fw + fw);
+        if (part.featherRight) {
+            var feather = Math.min(part.featherRight, fw >> 2);
+            for (var y = 0; y < fh; y++) {
+                var drow = (fy + y) * vw + fx, srow = y * fw;
+                sub.copy(atlas, drow, srow, srow + fw - feather);
+                for (var fx2 = 0; fx2 < feather; fx2++) {
+                    var a = 1 - (fx2 + 1) / (feather + 1); // 1 -> 0 across the overlap
+                    var di = drow + fw - feather + fx2;
+                    atlas[di] = Math.round(sub[srow + fw - feather + fx2] * a + atlas[di] * (1 - a));
+                }
+            }
+        } else {
+            for (var y = 0; y < fh; y++) sub.copy(atlas, (fy + y) * vw + fx, y * fw, y * fw + fw);
+        }
         var sbase = fw * fh, dbase = vw * vh, sh2 = fw >> 1, dh2 = vw >> 1;
+        var cfeather = part.featherRight ? Math.max(1, Math.min(part.featherRight, fw >> 2) >> 1) : 0;
         for (var cy = 0; cy < (fh >> 1); cy++) {
             var dy2 = (fy >> 1) + cy;
-            sub.copy(atlas, dbase + dy2 * vw + (fx >> 1), sbase + cy * fw, sbase + cy * fw + sh2);
-            sub.copy(atlas, dbase + dy2 * vw + dh2 + (fx >> 1), sbase + cy * fw + sh2, sbase + cy * fw + fw);
+            var uDst = dbase + dy2 * vw + (fx >> 1), vDst = uDst + dh2;
+            var uKeep = cfeather ? Buffer.from(atlas.slice(uDst + sh2 - cfeather, uDst + sh2)) : null;
+            var vKeep = cfeather ? Buffer.from(atlas.slice(vDst + sh2 - cfeather, vDst + sh2)) : null;
+            sub.copy(atlas, uDst, sbase + cy * fw, sbase + cy * fw + sh2);
+            sub.copy(atlas, vDst, sbase + cy * fw + sh2, sbase + cy * fw + fw);
+            for (var cx2 = 0; cx2 < cfeather; cx2++) {
+                var ca = 1 - (cx2 + 1) / (cfeather + 1);
+                atlas[uDst + sh2 - cfeather + cx2] = Math.round(atlas[uDst + sh2 - cfeather + cx2] * ca + uKeep[cx2] * (1 - ca));
+                atlas[vDst + sh2 - cfeather + cx2] = Math.round(atlas[vDst + sh2 - cfeather + cx2] * ca + vKeep[cx2] * (1 - ca));
+            }
         }
     });
     // rounded corners: blacken a small radius at the frame corners

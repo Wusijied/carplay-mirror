@@ -198,10 +198,10 @@ g = m.geometry('contain', 'map', { crop: true, width: 200 });
 assert.strictEqual(g[0].sx, 200); assert.strictEqual(g[0].sw, 1720);
 // HUD crops corrected for sidebar: turn card left edge clamped to content
 var hcfg2 = m.hudDefaults();
-assert.deepStrictEqual(m.hudCropRect(hcfg2, 'turn'), { sx: 140, sy: 24, sw: 510, sh: 300 });
+assert.deepStrictEqual(m.hudCropRect(hcfg2, 'turn'), { sx: 140, sy: 24, sw: 560, sh: 255 });
 assert.deepStrictEqual(m.hudCropRect(hcfg2, 'map'), { sx: 700, sy: 0, sw: 1120, sh: 720 });
 hcfg2.sidebarCrop = false;
-assert.deepStrictEqual(m.hudCropRect(hcfg2, 'turn'), { sx: 130, sy: 24, sw: 520, sh: 300 });
+assert.deepStrictEqual(m.hudCropRect(hcfg2, 'turn'), { sx: 130, sy: 24, sw: 570, sh: 255 });
 // bandwidth unchanged by sidebar crop (same ladders)
 assert.ok(m.mapLadderBytes(0, 'crop') + m.hudBytes(0) < 5.2 * 1048576, 'total under ceiling after sidebar crop');
 console.log('sidebar tests passed');
@@ -370,3 +370,18 @@ var src6 = require('fs').readFileSync(__dirname + '/../native/carplay-mirror/mir
 assert.ok(src6.indexOf('fallbackArmed') >= 0 && src6.indexOf('25000') >= 0, 'fallback gate-silence arming');
 assert.ok(src6.indexOf("frontSource: frontSource()") >= 0, 'diag front source');
 console.log('0.4.6 foreground verdict/hysteresis tests passed');
+
+// 0.4.6 HUD seam: contiguous crops, aspect-true rects, overlap feather,
+// no black vertical gap column between turn card and map
+var hcfg6 = m.hudDefaults(), hg6 = m.hudGeometry(hcfg6);
+var turnCrop6 = m.hudCropRect(hcfg6, 'turn'), mapCrop6 = m.hudCropRect(hcfg6, 'map');
+assert.strictEqual(turnCrop6.sx + turnCrop6.sw, mapCrop6.sx, 'crops contiguous at x700, no missing segment');
+assert.ok(hg6.turn.dx + hg6.turn.dw > hg6.map.dx, 'turn rect overlaps map rect (feather zone), no gap');
+assert.ok(Math.abs(hg6.turn.dw / hg6.turn.dh - turnCrop6.sw / turnCrop6.sh) < 0.05, 'turn aspect preserved');
+assert.ok(Math.abs(hg6.map.dw / hg6.map.dh - mapCrop6.sw / mapCrop6.sh) < 0.05, 'map aspect preserved');
+// bright frame: every column across the seam is painted (no black stripe)
+var seamAtlas = m.toHUDAtlas({ width: W, height: H, bgr: true, data: brightData }, hcfg6, 448, 224, null, {});
+var seamRow = 40 * 448;
+for (var sx6 = 170; sx6 <= 200; sx6++)
+    assert.ok(seamAtlas[seamRow + sx6] > 150, 'seam column ' + sx6 + ' painted Y=' + seamAtlas[seamRow + sx6]);
+console.log('0.4.6 HUD seam tests passed');
