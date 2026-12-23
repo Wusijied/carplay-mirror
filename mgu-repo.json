@@ -1,5 +1,19 @@
 {
- "schema": 1,
+ "apps": {
+  "build": {
+   "args": [
+    "{id}"
+   ],
+   "output": "dist/{id}@{version}.tgz",
+   "python": "kit/tools/build.py",
+   "sdk": "oap-sdk"
+  },
+  "manifest": "app.json",
+  "mguHmi": [
+   "ID7"
+  ],
+  "path": "apps/*"
+ },
  "components": [
   {
    "id": "carplay-mirror",
@@ -14,22 +28,8 @@
    },
    "title": "CarPlay whole interface -> cluster (prototype)",
    "uninstallable": true,
-   "version": "0.4.11"
+   "version": "0.4.12"
   }
  ],
- "apps": {
-  "path": "apps/*",
-  "manifest": "app.json",
-  "mguHmi": [
-   "ID7"
-  ],
-  "build": {
-   "python": "kit/tools/build.py",
-   "args": [
-    "{id}"
-   ],
-   "sdk": "oap-sdk",
-   "output": "dist/{id}@{version}.tgz"
-  }
- }
+ "schema": 1
 }

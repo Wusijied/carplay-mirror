@@ -21,9 +21,9 @@ function configOf(settings) {
         mode: settings.get('mode') === 'contain' ? 'contain' : 'crop',
         sidebar: settings.get('sidebar') === 'keep' ? 'keep' : 'crop',
         hud: ['auto', 'on', 'off'].indexOf(settings.get('hud')) >= 0 ? settings.get('hud') : 'auto',
-        hudSize: settings.get('hudSize') || 100,
+        hudSize: settings.get('hudSize') || 120,
         hudX: settings.get('hudX') || 0,
-        hudY: settings.get('hudY') || 0,
+        hudY: settings.get('hudY') === undefined || settings.get('hudY') === null ? -10 : settings.get('hudY'),
         brightness: settings.get('brightness') || 100,
         hudBrightness: settings.get('hudBrightness') || 100
     };
@@ -83,7 +83,7 @@ var ROWS = [
     { key: 'mode', label: '画面模式', opts: [['crop', '填满'], ['contain', '等比']] },
     { key: 'sidebar', label: '状态栏', opts: [['crop', '裁掉'], ['keep', '保留']] },
     { key: 'hud', label: 'HUD 地图', opts: [['auto', '自动'], ['on', '常开'], ['off', '关闭']] },
-    { key: 'hudSize', label: 'HUD 大小', step: 10, min: 30, max: 100, unit: '%' },
+    { key: 'hudSize', label: 'HUD 大小', step: 10, min: 30, max: 160, unit: '%' },
     { key: 'hudX', label: 'HUD 左右', step: 20, min: -100, max: 100, unit: 'px' },
     { key: 'hudY', label: 'HUD 上下', step: 20, min: -60, max: 60, unit: 'px' },
     { key: 'brightness', label: '仪表亮度', step: 10, min: 50, max: 150, unit: '%' },

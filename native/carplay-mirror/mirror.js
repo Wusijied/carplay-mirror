@@ -26,6 +26,10 @@
  * cropped per sidebar setting) contain-fit into the visible window —
  * no half-map crop, no bottom-left mask. Turn/map crops are still
  * sampled for nav detection only (auto shows only while navigating).
+ * HUD clarity (0.4.12): atlas is window-native 560x280 (was 448x224
+ * upscaled 1.25x), default size 120% (nearly fills window height,
+ * sides clip), size up to 160% zoom; footprint-spread box sampling +
+ * HUD unsharp 0.65. YUV420 chroma stays half-res (cluster-render fixed).
  * Sidebar (0.3.1): the CarPlay dock/status sidebar is cropped off the left
  * of the capture before scaling (default 140 px, sidebar:width:N to tune,
  * sidebar:on keeps it). The base project's Dashboard crop starts at x=140
@@ -66,7 +70,7 @@ function mkdirp(dir) {
 }
 function configDefaults() {
     return { enabled: true, target: 'map', mode: 'crop', sidebar: 'crop', sidebarWidth: 140,
-        hud: 'auto', hudSize: 100, hudX: 0, hudY: 0, brightness: 100, hudBrightness: 100 };
+        hud: 'auto', hudSize: 120, hudX: 0, hudY: -10, brightness: 100, hudBrightness: 100 };
 }
 function cleanConfig(c) {
     var d = configDefaults(), o = {};
@@ -77,9 +81,9 @@ function cleanConfig(c) {
     o.sidebar = c.sidebar === 'keep' ? 'keep' : 'crop';
     o.sidebarWidth = Math.max(0, Math.min(480, parseInt(c.sidebarWidth, 10) || d.sidebarWidth));
     o.hud = ['auto', 'on', 'off'].indexOf(c.hud) >= 0 ? c.hud : 'auto';
-    o.hudSize = Math.max(30, Math.min(100, parseInt(c.hudSize, 10) || 100));
+    o.hudSize = Math.max(30, Math.min(160, parseInt(c.hudSize, 10) || d.hudSize));
     o.hudX = Math.max(-200, Math.min(200, parseInt(c.hudX, 10) || 0));
-    o.hudY = Math.max(-150, Math.min(150, parseInt(c.hudY, 10) || 0));
+    o.hudY = Math.max(-150, Math.min(150, parseInt(c.hudY, 10) || (c.hudY === 0 || c.hudY === '0' ? 0 : d.hudY)));
     o.brightness = Math.max(50, Math.min(150, parseInt(c.brightness, 10) || 100));
     o.hudBrightness = Math.max(50, Math.min(150, parseInt(c.hudBrightness, 10) || 100));
     return o;
@@ -245,7 +249,7 @@ function applyBrightness(atlas, vw, vh, pct) {
  * (amount 0.35) to restore edge contrast the box + 4:2:0 chroma soften.
  * The video atlas format is fixed 4:2:0 by cluster-render (no 4:4:4), so
  * coloured text edges stay chroma-limited; luma carries the readability. */
-function toYUVAtlas(img, geo, vw, vh, atlas, brightnessPct) {
+function toYUVAtlas(img, geo, vw, vh, atlas, brightnessPct, sharpenAmount) {
     var need = vw * vh + vw * (vh >> 1);
     if (!atlas || atlas.length !== need) atlas = Buffer.alloc(need);
     var W = img.width, H = img.height, ch = 4, bgr = img.bgr, data = img.data;
@@ -261,22 +265,34 @@ function toYUVAtlas(img, geo, vw, vh, atlas, brightnessPct) {
     }
     var y, x;
     var lut = brightnessLuts(brightnessPct);
-    var colOff = new Int32Array(vw), c0 = bgr ? 2 : 0, c2 = bgr ? 0 : 2;
-    for (x = 0; x < vw; x++) colOff[x] = Math.max(0, Math.min(W - 2, Math.round(geo.sx + (x + 0.5) * geo.sw / vw - 0.5))) * ch;
+    /* 0.4.12: spread the 2x2 box across the output pixel's source footprint
+     * (HUD 1780->560 is 3.18x; adjacent-pixel sampling undersampled and
+     * aliased). Samples sit at footprint edges (centre +/- footprint/2) on each axis: same
+     * cost, much closer to a true area average. */
+    var c0 = bgr ? 2 : 0, c2 = bgr ? 0 : 2;
+    var colOff = new Int32Array(vw), colOff2 = new Int32Array(vw);
+    var stepX = geo.sw / vw, stepY = geo.sh / vh;
+    for (x = 0; x < vw; x++) {
+        var cx = geo.sx + (x + 0.5) * stepX;
+        colOff[x] = Math.max(0, Math.min(W - 1, Math.round(cx - stepX * 0.5 - 0.5))) * ch;
+        colOff2[x] = Math.max(0, Math.min(W - 1, Math.round(cx + stepX * 0.5 - 0.5))) * ch;
+    }
     for (y = 0; y < vh; y++) {
-        var y0 = Math.max(0, Math.min(H - 2, Math.round(geo.sy + (y + 0.5) * geo.sh / vh - 0.5)));
-        var rowOff = y0 * W * ch, rowOff2 = rowOff + W * ch;
+        var cy = geo.sy + (y + 0.5) * stepY;
+        var y0 = Math.max(0, Math.min(H - 1, Math.round(cy - stepY * 0.5 - 0.5)));
+        var y1 = Math.max(0, Math.min(H - 1, Math.round(cy + stepY * 0.5 - 0.5)));
+        var rowOff = y0 * W * ch, rowOff2 = y1 * W * ch;
         var yi = y * vw;
         for (x = 0; x < vw; x++, yi++) {
-            var i00 = rowOff + colOff[x], i10 = rowOff2 + colOff[x];
-            var r = (data[i00 + c0] + data[i00 + ch + c0] + data[i10 + c0] + data[i10 + ch + c0]) * 0.25;
-            var gg = (data[i00 + 1] + data[i00 + ch + 1] + data[i10 + 1] + data[i10 + ch + 1]) * 0.25;
-            var b = (data[i00 + c2] + data[i00 + ch + c2] + data[i10 + c2] + data[i10 + ch + c2]) * 0.25;
+            var i00 = rowOff + colOff[x], i01 = rowOff + colOff2[x], i10 = rowOff2 + colOff[x], i11 = rowOff2 + colOff2[x];
+            var r = (data[i00 + c0] + data[i01 + c0] + data[i10 + c0] + data[i11 + c0]) * 0.25;
+            var gg = (data[i00 + 1] + data[i01 + 1] + data[i10 + 1] + data[i11 + 1]) * 0.25;
+            var b = (data[i00 + c2] + data[i01 + c2] + data[i10 + c2] + data[i11 + c2]) * 0.25;
             var yv = clamp8(0.299 * r + 0.587 * gg + 0.114 * b);
             atlas[yi] = lut ? lut.y[yv] : yv;
         }
     }
-    sharpenY(atlas, vw, vh, 0.35);
+    sharpenY(atlas, vw, vh, sharpenAmount === undefined ? 0.35 : sharpenAmount);
     var base = vw * vh, half = vw >> 1;
     for (y = 0; y < (vh >> 1); y++) {
         var ccy = geo.sy + (2 * y + 1) * geo.sh / vh;
@@ -359,9 +375,10 @@ var HUD_W = 800, HUD_H = 480;
 var HUD_WIN = { x: 120, y: 100, w: 560, h: 280 };   // visible through windshield
 var HUD_BMW = { x0: 120, y0: 235, x1: 350, y1: 380 }; // BMW speed/limit/rev: keep black
 var HUD_LADDER = [
+    [560, 280, 4],    // 0.90 MB/s declared; window-native atlas (0.4.12)
+    [560, 280, 3],    // 0.67 MB/s
     [448, 224, 3],    // 0.43 MB/s
     [448, 224, 2],
-    [336, 168, 2],
     [336, 168, 1]
 ];
 function hudBytes(i) { var l = HUD_LADDER[i]; return l[0] * l[1] * 1.5 * l[2]; }
@@ -370,7 +387,7 @@ function hudBytes(i) { var l = HUD_LADDER[i]; return l[0] * l[1] * 1.5 * l[2]; }
  * via the control socket (hud:crop:turn:x,y,w,h / hud:crop:map:x,y,w,h). */
 function hudDefaults() {
     return {
-        on: true, auto: true, sizePct: 100, dx: 0, dy: 0,
+        on: true, auto: true, sizePct: 120, dx: 0, dy: -10,
         black: 48,            // luma at/below this crushes to pure black; 0 = off
         brightness: 100,      // HUD luma gain %; applied after crush, black stays 0
         sidebarCrop: true, sidebarWidth: 140,
@@ -385,14 +402,19 @@ function hudDefaults() {
  * never by stretching. The rect itself may overlap HUD_BMW; that
  * corner is masked to black in toHUDAtlas so BMW speed/limit shows. */
 function hudGeometry(cfg) {
-    var k = Math.max(30, Math.min(100, cfg.sizePct)) / 100;
+    /* 0.4.12: size may exceed 100% (up to 160): the rect then overflows
+     * the visible window and toHUDAtlas clips it (zoom, edges cropped —
+     * user-selectable). 100% = contain full width; default 120% nearly
+     * fills the window height. Position centres horizontally, sits
+     * upper (dy default -10) to stay clear of the BMW speed readout;
+     * dx/dy still move it, overflow allowed on every side. */
+    var k = Math.max(30, Math.min(160, cfg.sizePct)) / 100;
     var src = hudSrcRect(cfg);
     var scale = Math.min(HUD_WIN.w * k / src.sw, HUD_WIN.h * k / src.sh);
     var w = Math.round(src.sw * scale), h = Math.round(src.sh * scale);
     var x = HUD_WIN.x + Math.round((HUD_WIN.w - w) / 2) + cfg.dx;
     var y = HUD_WIN.y + Math.round((HUD_WIN.h - h) / 2) + cfg.dy;
-    x = Math.max(HUD_WIN.x, Math.min(HUD_WIN.x + HUD_WIN.w - w, x));
-    y = Math.max(HUD_WIN.y, Math.min(HUD_WIN.y + HUD_WIN.h - h, y));
+    if (h <= HUD_WIN.h) y = Math.max(HUD_WIN.y, Math.min(HUD_WIN.y + HUD_WIN.h - h, y));
     return { map: { dx: x, dy: y, dw: w, dh: h } };
 }
 /* HUD source (0.4.11): whole CarPlay interface, dock cropped per sidebar
@@ -537,41 +559,27 @@ function toHUDAtlas(img, cfg, vw, vh, atlas, scratch) {
     ];
     scratch = scratch || {};
     parts.forEach(function (part, pi) {
-        var fx = Math.round((part.dst.dx - HUD_WIN.x) * vw / HUD_WIN.w);
-        var fy = Math.round((part.dst.dy - HUD_WIN.y) * vh / HUD_WIN.h);
+        var fx = Math.round((part.dst.dx - HUD_WIN.x) * vw / HUD_WIN.w / 2) * 2;
+        var fy = Math.round((part.dst.dy - HUD_WIN.y) * vh / HUD_WIN.h / 2) * 2;
         var fw = Math.max(2, Math.round(part.dst.dw * vw / HUD_WIN.w / 2) * 2);
         var fh = Math.max(2, Math.round(part.dst.dh * vh / HUD_WIN.h / 2) * 2);
-        fx = Math.max(0, Math.min(vw - fw, fx)); fy = Math.max(0, Math.min(vh - fh, fy));
+        /* 0.4.12 zoom overflow: keep fx/fy possibly negative / beyond the
+         * atlas; blit below clips to the intersection instead of shifting
+         * the picture back inside (which would undo the zoom centring). */
         var key = 'p' + pi;
-        scratch[key] = toYUVAtlas(img, { sx: part.src.sx, sy: part.src.sy, sw: part.src.sw, sh: part.src.sh }, fw, fh, scratch[key]);
+        scratch[key] = toYUVAtlas(img, { sx: part.src.sx, sy: part.src.sy, sw: part.src.sw, sh: part.src.sh }, fw, fh, scratch[key], null, 0.65); // HUD unsharp stronger: 3.18x downscale + 4:2:0
         var sub = scratch[key];
-        if (part.featherRight) {
-            var feather = Math.min(part.featherRight, fw >> 2);
-            for (var y = 0; y < fh; y++) {
-                var drow = (fy + y) * vw + fx, srow = y * fw;
-                sub.copy(atlas, drow, srow, srow + fw - feather);
-                for (var fx2 = 0; fx2 < feather; fx2++) {
-                    var a = 1 - (fx2 + 1) / (feather + 1); // 1 -> 0 across the overlap
-                    var di = drow + fw - feather + fx2;
-                    atlas[di] = Math.round(sub[srow + fw - feather + fx2] * a + atlas[di] * (1 - a));
-                }
-            }
-        } else {
-            for (var y = 0; y < fh; y++) sub.copy(atlas, (fy + y) * vw + fx, y * fw, y * fw + fw);
-        }
-        var sbase = fw * fh, dbase = vw * vh, sh2 = fw >> 1, dh2 = vw >> 1;
-        var cfeather = part.featherRight ? Math.max(1, Math.min(part.featherRight, fw >> 2) >> 1) : 0;
-        for (var cy = 0; cy < (fh >> 1); cy++) {
-            var dy2 = (fy >> 1) + cy;
-            var uDst = dbase + dy2 * vw + (fx >> 1), vDst = uDst + dh2;
-            var uKeep = cfeather ? Buffer.from(atlas.slice(uDst + sh2 - cfeather, uDst + sh2)) : null;
-            var vKeep = cfeather ? Buffer.from(atlas.slice(vDst + sh2 - cfeather, vDst + sh2)) : null;
-            sub.copy(atlas, uDst, sbase + cy * fw, sbase + cy * fw + sh2);
-            sub.copy(atlas, vDst, sbase + cy * fw + sh2, sbase + cy * fw + fw);
-            for (var cx2 = 0; cx2 < cfeather; cx2++) {
-                var ca = 1 - (cx2 + 1) / (cfeather + 1);
-                atlas[uDst + sh2 - cfeather + cx2] = Math.round(atlas[uDst + sh2 - cfeather + cx2] * ca + uKeep[cx2] * (1 - ca));
-                atlas[vDst + sh2 - cfeather + cx2] = Math.round(atlas[vDst + sh2 - cfeather + cx2] * ca + vKeep[cx2] * (1 - ca));
+        var ix0 = Math.max(0, fx), iy0 = Math.max(0, fy);
+        var ix1 = Math.min(vw, fx + fw), iy1 = Math.min(vh, fy + fh);
+        if (ix1 > ix0 && iy1 > iy0) {
+            for (var y = iy0; y < iy1; y++)
+                sub.copy(atlas, y * vw + ix0, (y - fy) * fw + (ix0 - fx), (y - fy) * fw + (ix1 - fx));
+            var sbase = fw * fh, dbase = vw * vh, sh2 = fw >> 1, dh2 = vw >> 1;
+            for (var cy = iy0 >> 1; cy < (iy1 >> 1); cy++) {
+                var scy = cy - (fy >> 1), sx0 = (ix0 - fx) >> 1, cw = (ix1 - ix0) >> 1;
+                var uDst = dbase + cy * vw + (ix0 >> 1), vDst = uDst + dh2;
+                sub.copy(atlas, uDst, sbase + scy * fw + sx0, sbase + scy * fw + sx0 + cw);
+                sub.copy(atlas, vDst, sbase + scy * fw + sh2 + sx0, sbase + scy * fw + sh2 + sx0 + cw);
             }
         }
     });
@@ -938,7 +946,7 @@ mkdirp(path.dirname(STATUS_PATH));
                     if (hp[1] === 'on') { hudCfg.on = true; hudCfg.auto = false; hudDisabled = false; hudErrors = 0; }
                     else if (hp[1] === 'off') hudCfg.on = false;
                     else if (hp[1] === 'auto') { hudCfg.on = true; hudCfg.auto = true; hudDisabled = false; hudErrors = 0; }
-                    else if (hp[1] === 'size') hudCfg.sizePct = Math.max(30, Math.min(100, parseInt(hp[2], 10) || 100));
+                    else if (hp[1] === 'size') hudCfg.sizePct = Math.max(30, Math.min(160, parseInt(hp[2], 10) || 120));
                     else if (hp[1] === 'pos') { var pp = (hp[2] || '0,0').split(','); hudCfg.dx = parseInt(pp[0], 10) || 0; hudCfg.dy = parseInt(pp[1], 10) || 0; }
                     else if (hp[1] === 'black') hudCfg.black = Math.max(0, Math.min(120, parseInt(hp[2], 10) || 0));
                     else if (hp[1] === 'crop' && (hp[2] === 'turn' || hp[2] === 'map')) {
@@ -949,7 +957,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.11', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.12', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {

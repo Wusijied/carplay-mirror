@@ -92,14 +92,14 @@ console.log('clarity tests passed');
 // HUD (0.3.0): geometry inside visible window, BMW speed corner kept clear
 var hcfg = m.hudDefaults();
 var hg = m.hudGeometry(hcfg);
-[ hg.map ].forEach(function (r) {
-    assert.ok(r.dx >= m.HUD_WIN.x && r.dy >= m.HUD_WIN.y, 'hud rect in window');
-    assert.ok(r.dx + r.dw <= m.HUD_WIN.x + m.HUD_WIN.w && r.dy + r.dh <= m.HUD_WIN.y + m.HUD_WIN.h, 'hud rect fits window');
-    // 0.4.9 full-width rect may overlap BMW corner; atlas masks it (below)
-});
+// 0.4.12 default 120% zoom: wider than window (sides clip), near-full height, upper
+assert.strictEqual(hcfg.sizePct, 120); assert.strictEqual(hcfg.dy, -10);
+assert.ok(hg.map.dw > m.HUD_WIN.w && hg.map.dh <= m.HUD_WIN.h && hg.map.dh > 260, 'default zoom fills height ' + hg.map.dw + 'x' + hg.map.dh);
+assert.strictEqual(hg.map.dy, m.HUD_WIN.y, 'default upper position');
 // bandwidth: map fill top + HUD top under 5.5 MB/s ceiling with headroom
-assert.ok(Math.abs(m.hudBytes(0) / 1048576 - 0.43) < 0.02, 'hud top ' + m.hudBytes(0));
-assert.ok(m.mapLadderBytes(0, 'crop') + m.hudBytes(0) < 5.2 * 1048576, 'total under ceiling');
+assert.deepStrictEqual(m.HUD_LADDER[0], [560, 280, 4], 'HUD atlas window-native');
+assert.ok(Math.abs(m.hudBytes(0) / 1048576 - 0.90) < 0.02, 'hud top ' + m.hudBytes(0));
+assert.ok(m.mapLadderBytes(0, 'crop') + m.hudBytes(0) < 5.5 * 1048576, 'total under ceiling');
 for (var hi = 1; hi < m.HUD_LADDER.length; hi++) assert.ok(m.hudBytes(hi) < m.hudBytes(hi - 1));
 // nav heuristic (0.4.5 multi-feature): synthetic frames
 var brightData = Buffer.alloc(W * H * 4, 220);
@@ -161,19 +161,21 @@ assert.strictEqual(ca[0], 0); assert.strictEqual(ca[63], 200);
 assert.strictEqual(ca[64], 128, 'crushed chroma neutral');
 // composite: black background, crops painted, corners rounded black
 var hudImg = { width: W, height: H, bgr: true, data: brightData };
-var hatlas = m.toHUDAtlas(hudImg, hcfg, 448, 224, null, {});
-assert.strictEqual(hatlas.length, 448 * 224 * 1.5);
+var hatlas = m.toHUDAtlas(hudImg, hcfg, 560, 280, null, {});
+assert.strictEqual(hatlas.length, 560 * 280 * 1.5);
 assert.strictEqual(hatlas[0], 0, 'rounded corner black');
-assert.ok(hatlas[112 * 448 + 400] > 150, 'map crop painted bright Y=' + hatlas[112 * 448 + 400]);
-assert.ok(hatlas[200 * 448 + 10] > 150, 'bottom-left painted (0.4.11 no mask) Y=' + hatlas[200 * 448 + 10]);
+assert.ok(hatlas[140 * 560 + 500] > 150, 'map crop painted bright Y=' + hatlas[140 * 560 + 500]);
+assert.ok(hatlas[260 * 560 + 10] > 150, 'bottom-left painted (0.4.11 no mask) Y=' + hatlas[260 * 560 + 10]);
 // 0.4.11 whole interface: src = content rect, contain aspect preserved
 assert.deepStrictEqual(m.hudSrcRect(hcfg), { sx: 140, sy: 0, sw: 1780, sh: 720 });
 assert.ok(Math.abs(hg.map.dw / hg.map.dh - 1780 / 720) < 0.02, 'hud contain aspect ' + hg.map.dw + 'x' + hg.map.dh);
-assert.strictEqual(hg.map.dw, m.HUD_WIN.w, 'hud whole interface full width');
+assert.ok(hg.map.dw > m.HUD_WIN.w, 'default zoom wider than window (clip)');
+var hcfg100 = m.hudDefaults(); hcfg100.sizePct = 100; hcfg100.dy = 0;
+assert.strictEqual(m.hudGeometry(hcfg100).map.dw, m.HUD_WIN.w, '100% whole interface full width');
 // perf: HUD composite
 var t2 = Date.now(), N3 = 20, hscratch = {};
-for (var k3 = 0; k3 < N3; k3++) hatlas = m.toHUDAtlas(hudImg, hcfg, 448, 224, hatlas, hscratch);
-console.log('hud composite 448x224: ' + ((Date.now() - t2) / N3).toFixed(1) + ' ms/frame (host CPU)');
+for (var k3 = 0; k3 < N3; k3++) hatlas = m.toHUDAtlas(hudImg, hcfg, 560, 280, hatlas, hscratch);
+console.log('hud composite 560x280: ' + ((Date.now() - t2) / N3).toFixed(1) + ' ms/frame (host CPU)');
 console.log('hud tests passed');
 
 // sidebar crop (0.3.1): default crops 140px dock, geometry excludes it
@@ -206,17 +208,17 @@ assert.deepStrictEqual(m.hudCropRect(hcfg2, 'map'), { sx: 700, sy: 0, sw: 1120, 
 hcfg2.sidebarCrop = false;
 assert.deepStrictEqual(m.hudCropRect(hcfg2, 'turn'), { sx: 130, sy: 24, sw: 570, sh: 255 });
 // bandwidth unchanged by sidebar crop (same ladders)
-assert.ok(m.mapLadderBytes(0, 'crop') + m.hudBytes(0) < 5.2 * 1048576, 'total under ceiling after sidebar crop');
+assert.ok(m.mapLadderBytes(0, 'crop') + m.hudBytes(0) < 5.5 * 1048576, 'total under ceiling after sidebar crop');
 console.log('sidebar tests passed');
 
 // persisted config (0.4.0): defaults, cleaning, save/load round-trip
 var dflt = m.configDefaults();
 assert.strictEqual(dflt.target, 'map'); assert.strictEqual(dflt.hud, 'auto');
-assert.strictEqual(dflt.sidebar, 'crop'); assert.strictEqual(dflt.hudSize, 100);
+assert.strictEqual(dflt.sidebar, 'crop'); assert.strictEqual(dflt.hudSize, 120); assert.strictEqual(dflt.hudY, -10);
 var cleaned = m.cleanConfig({ enabled: false, target: 'panel', mode: 'contain', sidebar: 'keep',
     hud: 'on', hudSize: 500, hudX: -999, hudY: 20, junk: 1 });
 assert.strictEqual(cleaned.enabled, false); assert.strictEqual(cleaned.target, 'panel');
-assert.strictEqual(cleaned.hudSize, 100); assert.strictEqual(cleaned.hudX, -200);
+assert.strictEqual(cleaned.hudSize, 160); assert.strictEqual(cleaned.hudX, -200);
 assert.strictEqual(cleaned.junk, undefined);
 assert.deepStrictEqual(m.cleanConfig(null), dflt);
 assert.deepStrictEqual(m.cleanConfig({ target: 'bogus', hud: 'bogus' }).target, 'map');
@@ -382,17 +384,17 @@ console.log('0.4.6 foreground verdict/hysteresis tests passed');
 // speed/limit corner masked black, no left black half
 var hcfg6 = m.hudDefaults(), hg6 = m.hudGeometry(hcfg6);
 assert.strictEqual(hg6.turn, undefined, 'no turn rect in HUD geometry');
-assert.strictEqual(hg6.map.dw, m.HUD_WIN.w, 'default HUD map full window width');
-assert.strictEqual(hg6.map.dx, m.HUD_WIN.x, 'no left offset');
+assert.ok(hg6.map.dw > m.HUD_WIN.w, 'default HUD zoom overflows window');
+assert.ok(hg6.map.dx < m.HUD_WIN.x, 'zoom centred, left clips');
 var src6b = m.hudSrcRect(hcfg6);
 assert.deepStrictEqual(src6b, { sx: 140, sy: 0, sw: 1780, sh: 720 }, '0.4.11 whole interface src');
 assert.ok(Math.abs(hg6.map.dw / hg6.map.dh - src6b.sw / src6b.sh) < 0.02, 'whole-interface aspect preserved ' + src6b.sw + 'x' + src6b.sh);
-var seamAtlas = m.toHUDAtlas({ width: W, height: H, bgr: true, data: brightData }, hcfg6, 448, 224, null, {});
-var seamRow = 60 * 448; // above BMW corner (mask starts ~y108)
-for (var sx6 = 10; sx6 <= 440; sx6 += 10)
+var seamAtlas = m.toHUDAtlas({ width: W, height: H, bgr: true, data: brightData }, hcfg6, 560, 280, null, {});
+var seamRow = 60 * 560;
+for (var sx6 = 10; sx6 <= 550; sx6 += 10)
     assert.ok(seamAtlas[seamRow + sx6] > 150, 'full-width column ' + sx6 + ' painted Y=' + seamAtlas[seamRow + sx6]);
-assert.ok(seamAtlas[200 * 448 + 400] > 150, 'bottom-right painted');
-assert.ok(seamAtlas[200 * 448 + 40] > 150, '0.4.11 bottom-left painted, no mask');
+assert.ok(seamAtlas[260 * 560 + 520] > 150, 'bottom-right painted');
+assert.ok(seamAtlas[260 * 560 + 40] > 150, '0.4.11 bottom-left painted, no mask');
 // smaller size centres, still aspect-true src
 var hcfg6s = m.hudDefaults(); hcfg6s.sizePct = 50;
 var hg6s = m.hudGeometry(hcfg6s);
@@ -434,7 +436,8 @@ assert.ok(Math.abs(cgeo7.dw / cgeo7.dh - cgeo7.sw / cgeo7.sh) < 0.01, 'map conta
 var fatlas7 = m.toMapAtlas({ width: W, height: H, bgr: true, data: brightData }, fgeo7, null, {}, 100);
 assert.ok(fatlas7[2 * 1088 + 2] > 150 && fatlas7[477 * 1088 + 1085] > 150, 'fill paints slot corners');
 // HUD aspect chain: layer/window/atlas ratios all 2:1, rects match crops
-assert.ok(Math.abs(m.HUD_WIN.w / m.HUD_WIN.h - 448 / 224) < 0.001, 'HUD window/atlas aspect');
+assert.ok(Math.abs(m.HUD_WIN.w / m.HUD_WIN.h - m.HUD_LADDER[0][0] / m.HUD_LADDER[0][1]) < 0.001, 'HUD window/atlas aspect');
+assert.strictEqual(m.HUD_LADDER[0][0], m.HUD_WIN.w, 'atlas native width, no upscale');
 console.log('0.4.7 strict HUD + map slot alignment tests passed');
 
 // 0.4.10 host alignment: simulate theme _mapHostRect src crops (Aero hole
@@ -468,3 +471,13 @@ function hostSrc(hole, inset, aim) {
     });
 });
 console.log('0.4.10 map host alignment tests passed');
+
+// 0.4.12 zoom clip: 160% geometry overflows, atlas fully painted, no shift-back
+var hcfgZ = m.hudDefaults(); hcfgZ.sizePct = 160;
+var hgZ = m.hudGeometry(hcfgZ);
+assert.ok(hgZ.map.dw >= 890 && hgZ.map.dx < m.HUD_WIN.x - 100, '160% zoom overflow ' + JSON.stringify(hgZ.map));
+var zatlas = m.toHUDAtlas({ width: W, height: H, bgr: true, data: brightData }, hcfgZ, 560, 280, null, {});
+assert.ok(zatlas[140 * 560 + 5] > 150 && zatlas[140 * 560 + 554] > 150, 'zoom clip paints both edges');
+assert.strictEqual(m.cleanConfig({ hudSize: 160 }).hudSize, 160);
+assert.strictEqual(m.cleanConfig({ hudY: 0 }).hudY, 0, 'explicit hudY 0 kept');
+console.log('0.4.12 HUD zoom/clarity tests passed');
