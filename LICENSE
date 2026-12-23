@@ -1,0 +1,12 @@
+Mozilla Public License Version 2.0
+==================================
+
+The prototype code in this repository (native/carplay-mirror,
+test) is licensed under MPL-2.0.
+Full text: https://www.mozilla.org/en-US/MPL/2.0/
+
+Attribution / third-party components:
+- Design approach inspired by Brusk-eng/carplay-map-cluster (MPL-2.0);
+  this is a clean reimplementation, no code copied.
+- cluster-render (GPL-3.0-or-later) is NOT bundled; its client is
+  loaded at runtime from the copy already installed on the car.

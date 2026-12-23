@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MPL-2.0
+[Unit]
+Description=carplay-mirror: whole CarPlay interface on the cluster (prototype)
+RequiresMountsFor=/var/opt
+Wants=cluster-render.socket
+After=cluster-render.socket winston.service vsomeipd.service local-fs.target
+
+[Service]
+User=root
+Environment=WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/wayland PATH=/usr/bin:/bin
+ExecStart=/usr/bin/node /var/opt/carplay-mirror/current/mirror.js --mode contain
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

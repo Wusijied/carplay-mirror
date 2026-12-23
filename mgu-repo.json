@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "components": [
+    {
+      "id": "carplay-mirror",
+      "kind": "tool",
+      "mguHmi": [
+        "ID7"
+      ],
+      "path": "native/carplay-mirror",
+      "requires": {
+        "cluster-render": "0.2.0",
+        "mgu-deploy": "0.6.3"
+      },
+      "title": "CarPlay whole interface -> cluster (prototype)",
+      "uninstallable": true,
+      "version": "0.1.0"
+    }
+  ]
+}
