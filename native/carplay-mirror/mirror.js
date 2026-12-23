@@ -110,20 +110,26 @@ function ladderBytes(i) { var l = LADDER[i]; return l[0] * l[1] * 1.5 * l[2]; }
  *  - mode 'contain': whole screen into 1088x408 centred, nothing cropped.
  * Fill top rung 1088x480@6fps = 4.49 MB/s, under the ~5.5 ceiling with
  * headroom; contain top rung 1088x408@5fps = 3.18 MB/s. */
+/* 0.4.7: map atlas is ALWAYS the full slot 1088x480, every rung.
+ * Theme host src rects are slot pixels (MAP_SLOT 416,120,1088,480);
+ * a smaller/offset layer (old contain 1088x408 at y+36, lower rungs
+ * 960x424...) made the host crop misalign: picture shifted right,
+ * black on the left in-car. Degrade by fps only, never by pixels.
+ * Contain letterbox is painted inside the full-slot atlas. */
 var MAP_LADDER = [
-    [1088, 408, 5],
-    [960, 360, 5],
-    [832, 312, 5],
-    [832, 312, 3],
-    [640, 240, 3]
+    [1088, 480, 5],    // contain: 3.74 MB/s
+    [1088, 480, 4],
+    [1088, 480, 3],
+    [1088, 480, 2],
+    [1088, 480, 1]
 ];
 var MAP_FILL_LADDER = [
     [1088, 480, 6],    // 0.75 MB/frame -> 4.49 MB/s
     [1088, 480, 5],    // 3.74 MB/s
-    [960, 424, 5],
-    [832, 368, 5],
-    [832, 368, 3],
-    [640, 282, 3]
+    [1088, 480, 4],
+    [1088, 480, 3],
+    [1088, 480, 2],
+    [1088, 480, 1]
 ];
 function mapLadderBytes(i, mode) { var l = (mode === 'crop' ? MAP_FILL_LADDER : MAP_LADDER)[i]; return l[0] * l[1] * 1.5 * l[2]; }
 function ladderFor(target, mode) { return target === 'map' ? (mode === 'crop' ? MAP_FILL_LADDER : MAP_LADDER) : LADDER; }
@@ -281,6 +287,33 @@ function toYUVAtlas(img, geo, vw, vh, atlas, brightnessPct) {
     return atlas;
 }
 
+/* Paint one geometry rect into a full-slot 1088x480 map atlas (black
+ * elsewhere): contain letterbox lives inside the atlas so the producer
+ * layer is always exactly MAP_SLOT and host src crops align 1:1. */
+function blitAtlas(dst, vw, vh, sub, fw, fh, fx, fy) {
+    for (var y = 0; y < fh; y++) sub.copy(dst, (fy + y) * vw + fx, y * fw, y * fw + fw);
+    var sbase = fw * fh, dbase = vw * vh, sh2 = fw >> 1, dh2 = vw >> 1;
+    for (var cy = 0; cy < (fh >> 1); cy++) {
+        var uDst = dbase + ((fy >> 1) + cy) * vw + (fx >> 1);
+        sub.copy(dst, uDst, sbase + cy * fw, sbase + cy * fw + sh2);
+        sub.copy(dst, uDst + dh2, sbase + cy * fw + sh2, sbase + cy * fw + fw);
+    }
+}
+function toMapAtlas(img, geo, atlas, scratch, brightnessPct) {
+    var vw = MAP_W, vh = MAP_H, need = vw * vh + vw * (vh >> 1);
+    if (!atlas || atlas.length !== need) atlas = Buffer.alloc(need);
+    atlas.fill(0, 0, vw * vh); atlas.fill(128, vw * vh);
+    var fw = Math.max(2, Math.round(geo.dw / 2) * 2), fh = Math.max(2, Math.round(geo.dh / 2) * 2);
+    var fx = Math.max(0, Math.min(vw - fw, Math.round(geo.dx / 2) * 2));
+    var fy = Math.max(0, Math.min(vh - fh, Math.round(geo.dy / 2) * 2));
+    scratch = scratch || {};
+    scratch.sub = toYUVAtlas(img, geo, fw, fh, scratch.sub, brightnessPct);
+    blitAtlas(atlas, vw, vh, scratch.sub, fw, fh, fx, fy);
+    return atlas;
+}
+/* Producer layer rect for map target: always the whole slot. */
+function mapLayerRect() { return { x: MAP_X, y: MAP_Y, w: MAP_W, h: MAP_H, vw: MAP_W, vh: MAP_H }; }
+
 /* In-place unsharp on the Y plane, rolling two source rows so no full-frame
  * copy is allocated. Edge pixels are left as-is. */
 function sharpenY(atlas, vw, vh, amount) {
@@ -388,7 +421,7 @@ function hudCropRect(cfg, part) {
 function navFeatures(img, cfg) {
     var data = img.data, W = img.width, H = img.height;
     function sample(rect, cols, rows) {
-        var f = { n: 0, dark: 0, bright: 0, sat: 0, modal: 0, colours: {} };
+        var f = { n: 0, dark: 0, bright: 0, sat: 0, red: 0, modal: 0, colours: {} };
         for (var gy = 0; gy < rows; gy++) for (var gx = 0; gx < cols; gx++) {
             var x = Math.min(W - 1, Math.max(0, rect.sx + Math.floor((gx + 0.5) * rect.sw / cols)));
             var y = Math.min(H - 1, Math.max(0, rect.sy + Math.floor((gy + 0.5) * rect.sh / rows)));
@@ -398,12 +431,13 @@ function navFeatures(img, cfg) {
             if (lum < 80) f.dark++;
             if (lum > 170) f.bright++;
             if (sat > 90 && lum > 50) f.sat++;
+            if (r > 120 && r - g > 70 && r - b > 50) f.red++; // saturated red field (music album page)
             var key = (r >> 5) + ',' + (g >> 5) + ',' + (b >> 5);
             f.colours[key] = (f.colours[key] || 0) + 1;
             if (f.colours[key] > f.modal) f.modal = f.colours[key];
             f.n++;
         }
-        f.dark /= f.n; f.bright /= f.n; f.sat /= f.n; f.modal /= f.n;
+        f.dark /= f.n; f.bright /= f.n; f.sat /= f.n; f.red /= f.n; f.modal /= f.n;
         delete f.colours;
         return f;
     }
@@ -425,25 +459,38 @@ function navFeatures(img, cfg) {
     var iconRows = 0;
     for (var bi = 0; bi < 6; bi++) if (bands[bi] / bandN[bi] > 0.03) iconRows++;
     return { turn: turn, map: map, iconRows: iconRows,
-             satAll: (turn.sat + map.sat) / 2 };
+             satAll: (turn.sat + map.sat) / 2,
+             redAll: Math.max(turn.red, map.red) };
 }
 /* HUD auto show/hide hysteresis: navLikely alone flickers at the boundary.
  * Require 3 consecutive agreeing captures to switch, and hold a shown HUD
  * at least 4 s. Pure state machine for tests. */
-function navGate(state, likely, now) {
+function navGate(state, likely, now, veto) {
     state = state || { shown: false, streak: 0, since: 0 };
+    if (veto && state.shown) { state.shown = false; state.streak = 0; state.since = now; return state; } // saturated non-nav: hide now, no min-hold
     if (likely === state.shown) { state.streak = 0; return state; }
-    if (++state.streak < 3) return state;
+    if (++state.streak < (likely ? 4 : 3)) return state; // slow to show, faster to hide
     if (state.shown && now - state.since < 4000) return state;
     state.shown = likely; state.streak = 0; state.since = now;
     return state;
 }
+/* 0.4.7 strict (宁缺毋滥): music page still projected in-car — large
+ * saturated red field + white album block passed the old loose gates
+ * (or lingered via min-hold). Now ALL strong Gaode features must hit:
+ * dark uniform turn card with bright arrow/text, low saturation in
+ * both crops, no icon grid, and a saturated-red field vetoes outright.
+ * Uncertain = hidden. */
+function navVeto(img, cfg) {
+    var f = navFeatures(img, cfg);
+    return f.redAll > 0.05 || f.satAll > 0.18;
+}
 function navLikely(img, cfg) {
     var f = navFeatures(img, cfg), t = f.turn;
-    var card = t.dark >= 0.40 && t.modal >= 0.28 &&
-               t.bright >= 0.015 && t.bright <= 0.40 && t.sat <= 0.20;
-    var mapOk = f.map.sat <= 0.22;
-    var iconGrid = f.iconRows >= 2 && f.satAll >= 0.07;
+    if (f.redAll > 0.05 || f.satAll > 0.18) return false; // music/album veto
+    var card = t.dark >= 0.55 && t.modal >= 0.35 &&
+               t.bright >= 0.02 && t.bright <= 0.30 && t.sat <= 0.08;
+    var mapOk = f.map.sat <= 0.10 && f.map.modal >= 0.18;
+    var iconGrid = f.iconRows >= 2 && f.satAll >= 0.05;
     return card && mapOk && !iconGrid;
 }
 /* Crush dark luma to pure black in a YUV420 atlas (HUD black = transparent).
@@ -781,8 +828,11 @@ mkdirp(path.dirname(STATUS_PATH));
         var geos = geometry(mode, target, sidebar);
         geos.forEach(function (geo) {
             var vs = layerVideoSize(geo, ladderIdx, target, mode);
-            var ox = target === 'map' ? MAP_X : 0, oy = target === 'map' ? MAP_Y : 0; // map slot origin: host src rects are slot pixels; stock Map view shows it there too
-            var opts = { target: target, x: geo.dx + ox, y: geo.dy + oy, w: geo.dw, h: geo.dh, vw: vs[0], vh: vs[1], fps: ladderFor(target, mode)[ladderIdx][2] };
+            // map: layer is ALWAYS the full slot (416,120,1088x480) so theme
+            // host src rects (slot pixels) align; contain letterbox is inside atlas
+            var mr = target === 'map' ? mapLayerRect() : null;
+            var opts = mr ? { target: target, x: mr.x, y: mr.y, w: mr.w, h: mr.h, vw: mr.vw, vh: mr.vh, fps: ladderFor(target, mode)[ladderIdx][2] }
+                          : { target: target, x: geo.dx, y: geo.dy, w: geo.dw, h: geo.dh, vw: vs[0], vh: vs[1], fps: ladderFor(target, mode)[ladderIdx][2] };
             if (target === 'panel') opts.contend = true;   // map slot: no contend, theme hosts it
             else opts.hosted = true;  // producer layer a host of 'map' may place (theme window); without it the host never lands
             var ref = cr.video(opts);
@@ -887,7 +937,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.6', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.7', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {
@@ -954,12 +1004,14 @@ mkdirp(path.dirname(STATUS_PATH));
                 applyVisible(true);
                 diag.lastFrameAt = Date.now();
                 layers.forEach(function (l, idx) {
-                    atlases[idx] = toYUVAtlas(img, l.geo, l.vw, l.vh, atlases[idx], brightness);
+                    atlases[idx] = target === 'map'
+                        ? toMapAtlas(img, l.geo, atlases[idx], l.scratch || (l.scratch = {}), brightness)
+                        : toYUVAtlas(img, l.geo, l.vw, l.vh, atlases[idx], brightness);
                     cr.frame(l.ref, atlases[idx], frames); diag.mapFrames++;
                 });
                 frames++;
                 if (hudLayer) {
-                    hudNav = navGate(hudNav, hudCfg.auto ? navLikely(img, hudCfg) : true, Date.now());
+                    hudNav = navGate(hudNav, hudCfg.auto ? navLikely(img, hudCfg) : true, Date.now(), hudCfg.auto && navVeto(img, hudCfg));
                     var hudWant = hudCfg.on && !hudDisabled && hudNav.shown;
                     if (hudShown !== hudWant) { hudShown = hudWant; cr.set(hudLayer.ref, { visible: hudWant }); }
                     var div = Math.max(1, Math.round(fps / hudLayer.fps));
@@ -988,4 +1040,4 @@ mkdirp(path.dirname(STATUS_PATH));
 }
 
 if (require.main === module) main();
-module.exports = { gateFront: gateFront, dockLikely: dockLikely, dockFeatures: dockFeatures, frontVerdict: frontVerdict, frontGate: frontGate, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, navFeatures: navFeatures, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };
+module.exports = { gateFront: gateFront, dockLikely: dockLikely, dockFeatures: dockFeatures, frontVerdict: frontVerdict, frontGate: frontGate, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, navVeto: navVeto, navFeatures: navFeatures, toMapAtlas: toMapAtlas, mapLayerRect: mapLayerRect, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };

@@ -44,10 +44,10 @@ assert.strictEqual(g[0].dx, 0); assert.strictEqual(g[0].dy, 36);
 assert.strictEqual(g[0].sw, 1920); assert.strictEqual(g[0].sh, 720);
 assert.ok(g[0].dy + g[0].dh <= m.MAP_H, 'inside map slot');
 // map bandwidth top rung ~3.18 MB/s, ladder descending
-assert.ok(Math.abs(m.mapLadderBytes(0) / 1048576 - 3.18) < 0.05, 'map top ' + m.mapLadderBytes(0));
+assert.ok(Math.abs(m.mapLadderBytes(0) / 1048576 - 3.74) < 0.05, 'map top ' + m.mapLadderBytes(0)); // 0.4.7 full-slot atlas
 for (var j = 1; j < m.MAP_LADDER.length; j++) assert.ok(m.mapLadderBytes(j) < m.mapLadderBytes(j - 1));
 var mvs = m.layerVideoSize(g[0], 0, 'map');
-assert.deepStrictEqual(mvs, [1088, 408]);
+assert.deepStrictEqual(mvs, [1088, 480]); // 0.4.7 always full slot
 // status file format (theme waze.js: state/target/hosted===1)
 assert.deepStrictEqual(m.statusObject(true, 'map', true), { state: 'showing', target: 'map', hosted: 1 });
 assert.deepStrictEqual(m.statusObject(true, 'map', false), { state: 'showing', target: 'map' });
@@ -232,7 +232,8 @@ ng = m.navGate(ng, true, t); assert.strictEqual(ng.shown, false, 'one nav frame 
 ng = m.navGate(ng, false, t + 200); assert.strictEqual(ng.shown, false);
 ng = m.navGate(ng, true, t + 400); ng = m.navGate(ng, true, t + 600);
 assert.strictEqual(ng.shown, false, 'two agreeing frames still hold');
-ng = m.navGate(ng, true, t + 800); assert.strictEqual(ng.shown, true, 'three agreeing frames show');
+ng = m.navGate(ng, true, t + 800); assert.strictEqual(ng.shown, false, '0.4.7: three frames not enough');
+ng = m.navGate(ng, true, t + 1000); assert.strictEqual(ng.shown, true, 'four agreeing frames show');
 // alternating boundary samples never hide a shown HUD
 for (var f = 0; f < 20; f++) ng = m.navGate(ng, f % 2 === 0, t + 1000 + f * 200);
 assert.strictEqual(ng.shown, true, 'alternating samples do not flicker HUD off');
@@ -278,7 +279,7 @@ assert.strictEqual(m.configDefaults().brightness, 100);
 // map layer origin = theme MAP_SLOT (416,120): host src rects are slot pixels
 assert.strictEqual(m.MAP_X, 416); assert.strictEqual(m.MAP_Y, 120);
 var src3 = require('fs').readFileSync(__dirname + '/../native/carplay-mirror/mirror.js', 'utf8');
-assert.ok(src3.indexOf('geo.dx + ox') >= 0, 'map layer offset to MAP_SLOT origin');
+assert.ok(src3.indexOf('mapLayerRect()') >= 0, '0.4.7 map layer always full MAP_SLOT');
 assert.ok(src3.indexOf('host retry') >= 0, 'host retry fallback present');
 assert.ok(src3.indexOf('onlyBrightness') >= 0, 'brightness-only config must not rebuild layers');
 // perf: brightness folded into conversion, no extra pass
@@ -385,3 +386,41 @@ var seamRow = 40 * 448;
 for (var sx6 = 170; sx6 <= 200; sx6++)
     assert.ok(seamAtlas[seamRow + sx6] > 150, 'seam column ' + sx6 + ' painted Y=' + seamAtlas[seamRow + sx6]);
 console.log('0.4.6 HUD seam tests passed');
+
+// 0.4.7: strict HUD auto — saturated red music page vetoed + instant hide
+var redMusic = synthFrame([235, 235, 235], [
+    [140, 0, 1100, 720, [225, 30, 35]],          // big saturated red field
+    [1300, 120, 480, 480, [245, 245, 245]],      // white album block
+    [300, 90, 500, 60, [245, 245, 245]]
+]);
+assert.strictEqual(m.navVeto(redMusic, hcfg), true, 'red music veto ' + JSON.stringify(m.navFeatures(redMusic, hcfg)));
+assert.strictEqual(m.navLikely(redMusic, hcfg), false, 'red music hides HUD');
+var ng7 = { shown: true, streak: 0, since: 1000 };
+ng7 = m.navGate(ng7, false, 1500, true);
+assert.strictEqual(ng7.shown, false, 'veto hides immediately, no min-hold');
+// nav still shows under strict gates (day + night)
+assert.strictEqual(m.navLikely(navFrame, hcfg), true, 'strict: day nav shows');
+assert.strictEqual(m.navLikely(nightNav, hcfg), true, 'strict: night nav shows');
+assert.strictEqual(m.navLikely(homeFrame, hcfg), false, 'strict: home hides');
+// 0.4.7: map layer always full slot; contain letterbox inside atlas, centred
+assert.deepStrictEqual(m.mapLayerRect(), { x: 416, y: 120, w: 1088, h: 480, vw: 1088, vh: 480 });
+m.MAP_LADDER.concat(m.MAP_FILL_LADDER).forEach(function (l) {
+    assert.strictEqual(l[0], 1088); assert.strictEqual(l[1], 480, 'every rung full slot');
+});
+var cgeo7 = m.geometry('contain', 'map')[0]; // 1088x440 at dy20
+var catlas7 = m.toMapAtlas({ width: W, height: H, bgr: true, data: brightData }, cgeo7, null, {}, 100);
+assert.strictEqual(catlas7.length, 1088 * 480 * 1.5);
+assert.strictEqual(catlas7[5 * 1088 + 544], 0, 'contain top letterbox black inside atlas');
+assert.ok(catlas7[240 * 1088 + 10] > 150, 'contain fills slot width edge-to-edge (no left black)');
+assert.ok(catlas7[240 * 1088 + 1078] > 150, 'contain fills right edge');
+assert.ok(catlas7[459 * 1088 + 544] > 150, 'contain bottom row painted');
+assert.strictEqual(catlas7[475 * 1088 + 544], 0, 'contain bottom letterbox black');
+// crop/fill: whole slot painted, aspect preserved end to end
+var fgeo7 = m.geometry('crop', 'map')[0];
+assert.ok(Math.abs(fgeo7.dw / fgeo7.dh - fgeo7.sw / fgeo7.sh) < 0.01, 'map fill aspect preserved');
+assert.ok(Math.abs(cgeo7.dw / cgeo7.dh - cgeo7.sw / cgeo7.sh) < 0.01, 'map contain aspect preserved');
+var fatlas7 = m.toMapAtlas({ width: W, height: H, bgr: true, data: brightData }, fgeo7, null, {}, 100);
+assert.ok(fatlas7[2 * 1088 + 2] > 150 && fatlas7[477 * 1088 + 1085] > 150, 'fill paints slot corners');
+// HUD aspect chain: layer/window/atlas ratios all 2:1, rects match crops
+assert.ok(Math.abs(m.HUD_WIN.w / m.HUD_WIN.h - 448 / 224) < 0.001, 'HUD window/atlas aspect');
+console.log('0.4.7 strict HUD + map slot alignment tests passed');
