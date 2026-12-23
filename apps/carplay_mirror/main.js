@@ -23,7 +23,9 @@ function configOf(settings) {
         hud: ['auto', 'on', 'off'].indexOf(settings.get('hud')) >= 0 ? settings.get('hud') : 'auto',
         hudSize: settings.get('hudSize') || 100,
         hudX: settings.get('hudX') || 0,
-        hudY: settings.get('hudY') || 0
+        hudY: settings.get('hudY') || 0,
+        brightness: settings.get('brightness') || 100,
+        hudBrightness: settings.get('hudBrightness') || 100
     };
 }
 
@@ -83,7 +85,9 @@ var ROWS = [
     { key: 'hud', label: 'HUD 地图', opts: [['auto', '自动'], ['on', '常开'], ['off', '关闭']] },
     { key: 'hudSize', label: 'HUD 大小', step: 10, min: 30, max: 100, unit: '%' },
     { key: 'hudX', label: 'HUD 左右', step: 20, min: -100, max: 100, unit: 'px' },
-    { key: 'hudY', label: 'HUD 上下', step: 20, min: -60, max: 60, unit: 'px' }
+    { key: 'hudY', label: 'HUD 上下', step: 20, min: -60, max: 60, unit: 'px' },
+    { key: 'brightness', label: '仪表亮度', step: 10, min: 50, max: 150, unit: '%' },
+    { key: 'hudBrightness', label: 'HUD 亮度', step: 10, min: 50, max: 150, unit: '%' }
 ];
 
 function startSync(ctx) {
@@ -132,17 +136,39 @@ function Page(ctx, sync) {
         return { t: '工具运行中 · ' + where + ' · ' + hud + (st.front ? ' · CarPlay 在前台，正在镜像' : ' · 等待 CarPlay'), c: st.front ? C.green : C.dim };
     }
 
+    function diagText() {
+        var st = sync.status;
+        if (!st) return '诊断：工具无响应';
+        var d = st.diag || {};
+        var sf = d.statusFile ? (d.statusFile.state + '/' + d.statusFile.target + (d.statusFile.hosted ? '/hosted' : '')) : '无';
+        var t = '诊断：帧 ' + (d.mapFrames || 0) + ' · 前台 ' + (st.front ? '是' : '否') +
+            ' · hosted ' + (st.hosted ? '是' : '否') + ' · host_layers ' + (d.hostLayers ? '是' : '否') +
+            ' · status ' + sf;
+        if (d.refused) t += ' · 拒绝 ' + d.refused;
+        return t;
+    }
+    function diagHint() {
+        var st = sync.status;
+        if (!st || !st.diag) return '';
+        if (st.diag.mapFrames > 0 && !st.hosted && st.front)
+            return '帧在发但未进主题窗：确认主题在运行、地图显示已开、主题已更新';
+        return '';
+    }
+
     function render() {
         var cv = ctx.canvas(W, H);
         cv.clear(C.bg);
         drawText(cv, 'CarPlay 镜像', 48, 58, 34, C.text, { font: 'bold' });
         var st = statusText();
         drawText(cv, st.t, 48, 92, 19, st.c);
-        var y = 118, rh = 46;
+        drawText(cv, diagText(), 48, 116, 16, C.dim);
+        var hint = diagHint();
+        if (hint) drawText(cv, hint, 900, 116, 16, C.amber);
+        var y = 128, rh = 37;
         ROWS.forEach(function (row, i) {
             var ry = y + i * rh;
             cv.roundRect(40, ry, W - 80, rh - 6, 10, C.card);
-            drawText(cv, row.label, 68, ry + 28, 21, C.text);
+            drawText(cv, row.label, 68, ry + 24, 20, C.text);
             var val = ctx.settings.get(row.key);
             if (row.opts) {
                 var x = 560;
@@ -150,7 +176,7 @@ function Page(ctx, sync) {
                     var w = Math.max(150, textW(cv, o[1], 19) + 52);
                     var sel = val === o[0];
                     cv.roundRect(x, ry + 5, w, rh - 16, (rh - 16) / 2, sel ? C.blue : '#ffffff10');
-                    drawText(cv, o[1], x + w / 2, ry + 27, 19, sel ? '#ffffff' : C.dim, { align: 'center', font: sel ? 'bold' : 'label' });
+                    drawText(cv, o[1], x + w / 2, ry + 23, 18, sel ? '#ffffff' : C.dim, { align: 'center', font: sel ? 'bold' : 'label' });
                     (function (v) {
                         cv.target(x, ry, w, rh, function () { ctx.settings.set(row.key, v); kick(); }, 'set:' + row.key + ':' + v, 10);
                     })(o[0]);
@@ -159,10 +185,10 @@ function Page(ctx, sync) {
             } else {
                 var bx = 560, bw = 64;
                 cv.roundRect(bx, ry + 5, bw, rh - 16, 8, '#ffffff10');
-                drawText(cv, '-', bx + bw / 2, ry + 28, 24, C.text, { align: 'center' });
+                drawText(cv, '-', bx + bw / 2, ry + 24, 22, C.text, { align: 'center' });
                 cv.roundRect(bx + bw + 190, ry + 5, bw, rh - 16, 8, '#ffffff10');
-                drawText(cv, '+', bx + bw + 190 + bw / 2, ry + 28, 24, C.text, { align: 'center' });
-                drawText(cv, String(val) + ' ' + row.unit, bx + bw + 95, ry + 28, 21, C.text, { align: 'center', font: 'bold' });
+                drawText(cv, '+', bx + bw + 190 + bw / 2, ry + 24, 22, C.text, { align: 'center' });
+                drawText(cv, String(val) + ' ' + row.unit, bx + bw + 95, ry + 24, 20, C.text, { align: 'center', font: 'bold' });
                 (function (r) {
                     cv.target(bx, ry, bw, rh, function () { ctx.settings.set(r.key, Math.max(r.min, (ctx.settings.get(r.key) || 0) - r.step)); kick(); }, 'dec:' + r.key, 10);
                     cv.target(bx + bw + 190, ry, bw, rh, function () { ctx.settings.set(r.key, Math.min(r.max, (ctx.settings.get(r.key) || 0) + r.step)); kick(); }, 'inc:' + r.key, 10);

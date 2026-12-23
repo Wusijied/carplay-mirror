@@ -199,3 +199,43 @@ var src = require('fs').readFileSync(__dirname + '/../native/carplay-mirror/mirr
 assert.ok(src.indexOf('opts.hosted = true') >= 0, 'map layer hosted flag');
 assert.ok(src.indexOf('unchanged config must not rebuild') >= 0, 'applyConfig no-op guard');
 console.log('0.4.2 host/hysteresis tests passed');
+
+// 0.4.3: brightness gain, HUD black stays pure, config compat, MAP_SLOT origin
+assert.strictEqual(m.brightnessLuts(100), null, '100% is no-op');
+var lut150 = m.brightnessLuts(150);
+assert.strictEqual(lut150.y[0], 0, 'black stays black at 150%');
+assert.strictEqual(lut150.y[100], 150);
+assert.strictEqual(lut150.y[200], 255, 'highlights clip');
+assert.strictEqual(lut150.c[128], 128, 'neutral chroma stays neutral');
+assert.strictEqual(m.brightnessLuts(50).y[100], 50);
+// cluster conversion applies gain (grey 100 -> ~150 at 150%, -> 50 at 50%)
+var greyData = Buffer.alloc(W * H * 4, 100);
+var greyImg = { width: W, height: H, bgr: true, data: greyData };
+var ggeo = m.geometry('crop', 'map')[0];
+assert.ok(Math.abs(m.toYUVAtlas(greyImg, ggeo, 1088, 480, null, 150)[240 * 1088 + 544] - 150) <= 2, 'cluster 150%');
+assert.ok(Math.abs(m.toYUVAtlas(greyImg, ggeo, 1088, 480, null, 50)[240 * 1088 + 544] - 50) <= 2, 'cluster 50%');
+assert.ok(Math.abs(m.toYUVAtlas(greyImg, ggeo, 1088, 480, null)[240 * 1088 + 544] - 100) <= 2, 'cluster default 100%');
+// HUD: crush first, then gain — background and crushed pixels stay pure black even at 150%
+var hcfg3 = m.hudDefaults(); hcfg3.brightness = 150;
+var hatlas3 = m.toHUDAtlas({ width: W, height: H, bgr: true, data: brightData }, hcfg3, 448, 224, null, {});
+assert.strictEqual(hatlas3[0], 0, 'HUD corner pure black at 150%');
+assert.strictEqual(hatlas3[223 * 448 + 10], 0, 'HUD BMW corner pure black at 150%');
+var darkHud = m.toHUDAtlas({ width: W, height: H, bgr: true, data: darkData }, hcfg3, 448, 224, null, {});
+assert.strictEqual(darkHud[112 * 448 + 400], 0, 'crushed dark stays 0 after gain (no grey wash)');
+// config compat: old config without brightness defaults 100; range clamped
+assert.strictEqual(m.cleanConfig({}).brightness, 100);
+assert.strictEqual(m.cleanConfig({}).hudBrightness, 100);
+assert.strictEqual(m.cleanConfig({ brightness: 999, hudBrightness: 1 }).brightness, 150);
+assert.strictEqual(m.cleanConfig({ brightness: 999, hudBrightness: 1 }).hudBrightness, 50);
+assert.strictEqual(m.configDefaults().brightness, 100);
+// map layer origin = theme MAP_SLOT (416,120): host src rects are slot pixels
+assert.strictEqual(m.MAP_X, 416); assert.strictEqual(m.MAP_Y, 120);
+var src3 = require('fs').readFileSync(__dirname + '/../native/carplay-mirror/mirror.js', 'utf8');
+assert.ok(src3.indexOf('geo.dx + ox') >= 0, 'map layer offset to MAP_SLOT origin');
+assert.ok(src3.indexOf('host retry') >= 0, 'host retry fallback present');
+assert.ok(src3.indexOf('onlyBrightness') >= 0, 'brightness-only config must not rebuild layers');
+// perf: brightness folded into conversion, no extra pass
+var t3 = Date.now(), N4 = 20, batlas = null;
+for (var k4 = 0; k4 < N4; k4++) batlas = m.toYUVAtlas(img2, fgeo, 1088, 480, batlas, 130);
+console.log('fill convert 1088x480 + brightness130: ' + ((Date.now() - t3) / N4).toFixed(1) + ' ms/frame (host CPU)');
+console.log('0.4.3 brightness/host tests passed');
