@@ -1,7 +1,7 @@
 # CarPlay 整屏镜像到仪表（原型，未实车验证）
 
 把整个 CarPlay 界面（地图/音乐/电话/应用网格）镜像到 iDrive 7 全液晶仪表，
-无车速伴侣应用，车速/档位看原厂底部条或 HUD。行车可用设计，但**未经实车验证，不要直接上路依赖**。
+无车速伴侣应用，车速/档位看原厂底部条或 HUD。0.4.0 起带车机中文设置应用。行车可用设计，但**未经实车验证，不要直接上路依赖**。
 
 ## 原理
 `winston-grabber` 抓中控整屏（1920×720 BGRA）→ 降采样转 YUV420 →
@@ -77,11 +77,22 @@ map 位置。页面文案仍写 Waze，是主题侧文案，实际显示的是�
    activate 会拒绝共存（镜像顶替它的位置进主题 map 窗）。
 2. 确认已装 `cluster-render`（本源依赖它，不随包分发）。
 3. 车机打开 MGU Store → Sources（软件源）→ 添加源，填 `Wusijied/carplay-mirror`，刷新列表。
-4. 只安装工具 `carplay-mirror`（CarPlay whole interface -> cluster），
-   无伴侣应用、无需 kit 打包；车速看原厂底部条/HUD。
+4. 安装两个组件：工具 `carplay-mirror`（CarPlay whole interface -> cluster）
+   和设置应用 `CarPlay 镜像`（carplay_mirror，Store 用仓库内 kit 构建）。
 5. 长按音量旋钮约 30 秒重启主机；在 Cluster Themes 设置里开启地图显示，
    切到带地图窗的主题（如 Sport Nav），连接 CarPlay，镜像应出现在 map 位置。
 6. 先按下方实车测试清单停车测试，确认警告灯可见后再低速试。
+
+## 设置应用（0.4.0）
+车机应用列表打开「CarPlay 镜像」：中文设置页，旋钮转动选中、按下或触控
+点选，改动即时生效。设置项：镜像开关、显示位置（仪表地图窗/整屏仪表）、
+画面模式（填满/等比）、状态栏（裁掉/保留）、HUD 地图（自动/常开/关闭）、
+HUD 大小、HUD 左右/上下位置。页面顶部回读工具实际状态（工具是否运行、
+CarPlay 是否在前台、当前生效模式）；工具没装或没运行时会明确提示。
+右上角「全部设置」是 kit 的原生设置列表（同一份设置，旋钮兜底）。
+持久化两层：设置存在应用 data/settings.json；应用每次启动/改动把整份
+配置发给工具控制 socket，工具另存 /var/lib/carplay-mirror/config.json
+并在启动时加载，重启不丢。应用自启随车启动推送配置。
 
 控制（车机上）：向 `/dev/shm/carplay-mirror/ctl.sock` 发 JSON 行：
 `{"cmd":"disable"}` / `{"cmd":"enable"}` / `{"cmd":"target:map"}`（默认，进主题 map 窗）/
@@ -118,8 +129,8 @@ HUD 测试（停车）：连 CarPlay 开高德导航，看 HUD 转向卡+地图�
 各试一遍；日志看 budget 是否先降 HUD。
 
 ## 回滚
-Store 里卸载 `carplay-mirror` 即可（systemd unit 随包移除，镜像层消失，
-原仪表恢复）。紧急停用：`systemctl stop carplay-mirror` 或发 `disable`。
+Store 里卸载工具 `carplay-mirror` 与设置应用 `CarPlay 镜像` 即可（systemd unit
+随包移除，镜像层消失，原仪表恢复）。紧急停用：`systemctl stop carplay-mirror` 或发 `disable`。
 
 ## 未验证项（必须实车确认）
 - winston-grabber 在你的固件上抓屏权限与参数（`-s center -n 1`，BGRA 顺序）。
@@ -133,6 +144,9 @@ Store 里卸载 `carplay-mirror` 即可（systemd unit 随包移除，镜像层�
   HUD 出错自动禁用是否够快（仪表重启迹象）。
 - 状态栏实际宽度：默认裁 140px 是按底座项目裁切起点估的，实车看
   dock 是否裁干净/内容是否被多裁，不对用 `sidebar:width:N` 调。
+- 设置应用：中文页在车机渲染器上的显示与旋钮/触控操作、应用自启推送
+  配置、控制 socket 跨用户权限（工具 root 建 socket 并放宽 0666）、
+  /var/lib/carplay-mirror 配置目录可写性。
 - 长时间运行的 CPU/温度/休眠耗电。
 
 ## 实车测试清单
@@ -155,4 +169,5 @@ Store 里卸载 `carplay-mirror` 即可（systemd unit 随包移除，镜像层�
 ## 许可
 原型代码 MPL-2.0。底座思路来自 Brusk-eng/carplay-map-cluster（MPL-2.0，
 本原型为重新实现，未复制其代码）；cluster-render 为 GPL-3.0-or-later，
-运行时加载车上已安装的客户端，不随包分发。
+运行时加载车上已安装的客户端，不随包分发。kit/ 与 oap-sdk/ 复制自
+Wusijied/apps（kit 为 MIT，见 kit/LICENSE），用于 Store 在车上构建设置应用。

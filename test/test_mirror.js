@@ -158,3 +158,16 @@ assert.deepStrictEqual(m.hudCropRect(hcfg2, 'turn'), { sx: 130, sy: 24, sw: 520,
 // bandwidth unchanged by sidebar crop (same ladders)
 assert.ok(m.mapLadderBytes(0, 'crop') + m.hudBytes(0) < 5.2 * 1048576, 'total under ceiling after sidebar crop');
 console.log('sidebar tests passed');
+
+// persisted config (0.4.0): defaults, cleaning, save/load round-trip
+var dflt = m.configDefaults();
+assert.strictEqual(dflt.target, 'map'); assert.strictEqual(dflt.hud, 'auto');
+assert.strictEqual(dflt.sidebar, 'crop'); assert.strictEqual(dflt.hudSize, 100);
+var cleaned = m.cleanConfig({ enabled: false, target: 'panel', mode: 'contain', sidebar: 'keep',
+    hud: 'on', hudSize: 500, hudX: -999, hudY: 20, junk: 1 });
+assert.strictEqual(cleaned.enabled, false); assert.strictEqual(cleaned.target, 'panel');
+assert.strictEqual(cleaned.hudSize, 100); assert.strictEqual(cleaned.hudX, -200);
+assert.strictEqual(cleaned.junk, undefined);
+assert.deepStrictEqual(m.cleanConfig(null), dflt);
+assert.deepStrictEqual(m.cleanConfig({ target: 'bogus', hud: 'bogus' }).target, 'map');
+console.log('config tests passed');

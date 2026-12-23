@@ -39,6 +39,39 @@ var GEAR = { x0: 1380, x1: 1460, y0: 652 };          // keep uncovered (black-bo
 var CTL_SOCK = '/dev/shm/carplay-mirror/ctl.sock';
 var MAP_W = 1088, MAP_H = 480;                       // cluster-render map slot
 var STATUS_PATH = '/run/waze-on-cluster/status.json'; // theme waze.js reads this
+/* Persisted config (0.4.0): the settings app pushes its whole config over the
+ * control socket; we save it here (root-writable, survives reboot) and load
+ * it at startup, so the tool alone restores the last settings. The app's own
+ * copy lives in its data/settings.json (kit-persisted). */
+var CONFIG_PATH = process.env.CARPLAY_MIRROR_CONFIG || '/var/lib/carplay-mirror/config.json';
+function configDefaults() {
+    return { enabled: true, target: 'map', mode: 'crop', sidebar: 'crop', sidebarWidth: 140,
+        hud: 'auto', hudSize: 100, hudX: 0, hudY: 0 };
+}
+function cleanConfig(c) {
+    var d = configDefaults(), o = {};
+    c = c || {};
+    o.enabled = c.enabled !== false;
+    o.target = c.target === 'panel' ? 'panel' : 'map';
+    o.mode = c.mode === 'contain' ? 'contain' : 'crop';
+    o.sidebar = c.sidebar === 'keep' ? 'keep' : 'crop';
+    o.sidebarWidth = Math.max(0, Math.min(480, parseInt(c.sidebarWidth, 10) || d.sidebarWidth));
+    o.hud = ['auto', 'on', 'off'].indexOf(c.hud) >= 0 ? c.hud : 'auto';
+    o.hudSize = Math.max(30, Math.min(100, parseInt(c.hudSize, 10) || 100));
+    o.hudX = Math.max(-200, Math.min(200, parseInt(c.hudX, 10) || 0));
+    o.hudY = Math.max(-150, Math.min(150, parseInt(c.hudY, 10) || 0));
+    return o;
+}
+function loadConfig() {
+    try { return cleanConfig(JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'))); }
+    catch (e) { return configDefaults(); }
+}
+function saveConfig(c) {
+    try {
+        try { fs.mkdirSync(path.dirname(CONFIG_PATH)); } catch (e) {}
+        fs.writeFileSync(CONFIG_PATH, JSON.stringify(cleanConfig(c), null, 1));
+    } catch (e) { /* read-only fs: settings still apply until restart */ }
+}
 
 /* Quality ladder: [videoW, videoH, fps]. Atlas bytes/frame = w*h*1.5.
  * Budget: stay under ~4.6 MB/s of the ~5.5 MB/s cluster-render ceiling. */
@@ -256,7 +289,7 @@ function hudDefaults() {
     return {
         on: true, auto: true, sizePct: 100, dx: 0, dy: 0,
         black: 48,            // luma at/below this crushes to pure black; 0 = off
-        sidebarCrop: true, sidebarWidth: SIDEBAR_DEFAULT_W,
+        sidebarCrop: true, sidebarWidth: 140,
         turn: { sx: 130, sy: 24, sw: 520, sh: 300 },
         map: { sx: 700, sy: 0, sw: 1120, sh: 720 }
     };
@@ -415,7 +448,9 @@ function loadClient(log) {
 
 function main() {
     var args = process.argv.slice(2);
-    var mode = 'crop', target = 'map', enabled = true, sidebar = sidebarDefaults();
+    var cfg = loadConfig();
+    var mode = cfg.mode, target = cfg.target, enabled = cfg.enabled;
+    var sidebar = { crop: cfg.sidebar !== 'keep', width: cfg.sidebarWidth };
     for (var i = 0; i < args.length; i++) {
         if (args[i] === '--mode') mode = args[++i];
         else if (args[i] === '--target') target = args[++i] === 'panel' ? 'panel' : 'map';
@@ -429,7 +464,10 @@ function main() {
     var ClusterRender = loadClient(log);
     var cr = new ClusterRender('carplay_mirror', '/dev/shm/cluster-render/render.sock');
     var ladderIdx = 0, layers = [], atlases = [], shown = null;
-    var hudCfg = hudDefaults(), hudIdx = 0, hudLayer = null, hudAtlas = null, hudScratch = {}, hudShown = null, hudErrors = 0, hudDisabled = false, hudTick = 0;
+    var hudCfg = hudDefaults();
+    hudCfg.on = cfg.hud !== 'off'; hudCfg.auto = cfg.hud === 'auto';
+    hudCfg.sizePct = cfg.hudSize; hudCfg.dx = cfg.hudX; hudCfg.dy = cfg.hudY;
+    hudCfg.sidebarCrop = sidebar.crop; hudCfg.sidebarWidth = sidebar.width; hudIdx = 0, hudLayer = null, hudAtlas = null, hudScratch = {}, hudShown = null, hudErrors = 0, hudDisabled = false, hudTick = 0;
     var hosted = false;
     var gate = startGate(log, function (front) { log('screenOwner -> ' + (front ? 'PROJECTED (mirror)' : 'NATIVE (hide)')); writeStatus(); });
     function writeStatus() {
@@ -483,6 +521,23 @@ function main() {
     cr.on('ready', function () { shown = null; });
     cr.connect();
 
+    function currentConfig() {
+        return { enabled: enabled, target: target, mode: mode,
+            sidebar: sidebar.crop ? 'crop' : 'keep', sidebarWidth: sidebar.width,
+            hud: !hudCfg.on ? 'off' : (hudCfg.auto ? 'auto' : 'on'),
+            hudSize: hudCfg.sizePct, hudX: hudCfg.dx, hudY: hudCfg.dy };
+    }
+    function applyConfig(c) {
+        cfg = cleanConfig(c);
+        enabled = cfg.enabled; target = cfg.target; mode = cfg.mode; ladderIdx = 0;
+        sidebar = { crop: cfg.sidebar !== 'keep', width: cfg.sidebarWidth };
+        hudCfg.on = cfg.hud !== 'off'; hudCfg.auto = cfg.hud === 'auto';
+        if (hudCfg.on) { hudDisabled = false; hudErrors = 0; }
+        hudCfg.sizePct = cfg.hudSize; hudCfg.dx = cfg.hudX; hudCfg.dy = cfg.hudY;
+        hudCfg.sidebarCrop = sidebar.crop; hudCfg.sidebarWidth = sidebar.width;
+        saveConfig(cfg);
+        buildLayers();
+    }
     /* control socket: {"cmd":"enable"|"disable"|"mode:contain"|"mode:crop"|"target:map"|"target:panel"|"status"} */
     try { fs.mkdirSync(path.dirname(CTL_SOCK)); } catch (e) {}
     try { fs.unlinkSync(CTL_SOCK); } catch (e) {}
@@ -495,7 +550,8 @@ function main() {
             var lines = buf.split('\n'); buf = lines.pop();
             lines.forEach(function (line) {
                 var m; try { m = JSON.parse(line); } catch (e) { return; }
-                if (m.cmd === 'enable') { enabled = true; writeStatus(); }
+                if (m.cmd === 'config') { applyConfig(m.config); }
+                else if (m.cmd === 'enable') { enabled = true; writeStatus(); }
                 else if (m.cmd === 'disable') { enabled = false; writeStatus(); }
                 else if (m.cmd === 'mode:contain' || m.cmd === 'mode:crop') { mode = m.cmd.slice(5); ladderIdx = 0; buildLayers(); }
                 else if (m.cmd === 'target:map' || m.cmd === 'target:panel') { target = m.cmd.slice(7); ladderIdx = 0; buildLayers(); }
@@ -521,10 +577,14 @@ function main() {
                     }
                     buildLayers();
                 }
-                sock.write(JSON.stringify({ enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: gate.front, hosted: hosted, ladder: ladderIdx, hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, black: hudCfg.black, ladder: hudIdx } }) + '\n');
+                if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
+                sock.write(JSON.stringify({ enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx } }) + '\n');
             });
         });
-    }).listen(CTL_SOCK);
+    }).listen(CTL_SOCK, function () {
+        // the settings app runs as the OAP user, the tool as root: open the socket to it
+        try { fs.chmodSync(path.dirname(CTL_SOCK), 0o777); fs.chmodSync(CTL_SOCK, 0o666); } catch (e) {}
+    });
 
     var tmp = '/dev/shm/carplay_mirror_cap.rgb';
     var frames = 0, busy = false;
@@ -582,4 +642,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H };
+module.exports = { configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H };
