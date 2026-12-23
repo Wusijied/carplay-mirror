@@ -369,15 +369,62 @@ function hudCropRect(cfg, part) {
     var x0 = Math.max(r.sx, Math.max(0, Math.min(480, cfg.sidebarWidth | 0)));
     return { sx: x0, sy: r.sy, sw: Math.max(40, r.sx + r.sw - x0), sh: r.sh };
 }
-/* Non-navigation hide heuristic: a nav screen has a large dark turn card at
- * the crop rect (Gaode/Apple/Google cards are dark green/black) while music
- * and the app grid are mostly bright or colourful there. Sample the turn
- * crop on a grid; navLikely when >35% of samples are dark (luma<80).
- * Imperfect by design (dark album art can fool it): hud:on forces show,
- * hud:auto re-enables the heuristic, hud:off hides. */
-/* HUD auto show/hide hysteresis: navLikely alone flickers at the dark-ratio
- * boundary. Require 3 consecutive agreeing captures to switch, and hold a
- * shown HUD at least 4 s. Pure state machine for tests. */
+/* Non-navigation hide heuristic (0.4.5, multi-feature): dark ratio alone
+ * false-triggered on the CarPlay home screen (dark wallpaper + icon grid),
+ * projecting home icons cropped as if they were a turn card + map. A real
+ * nav screen must satisfy ALL of: (1) turn crop is a mostly-dark, colour-
+ * uniform card block (modal quantised colour dominates) with some bright
+ * arrow/distance text but not a bright screen; (2) saturation is low in
+ * both crops (icons/album art are saturated, cards/maps are not, route
+ * line aside); (3) no icon-grid signature (saturated-bright samples spread
+ * over >=2 horizontal bands). Dark wallpaper alone fails (1) for lack of
+ * bright card text; music fails (1)/(2); home grid fails (2)/(3).
+ * hud:on forces show, hud:auto uses this, hud:off hides. */
+function navFeatures(img, cfg) {
+    var data = img.data, W = img.width, H = img.height;
+    function sample(rect, cols, rows) {
+        var f = { n: 0, dark: 0, bright: 0, sat: 0, modal: 0, colours: {} };
+        for (var gy = 0; gy < rows; gy++) for (var gx = 0; gx < cols; gx++) {
+            var x = Math.min(W - 1, Math.max(0, rect.sx + Math.floor((gx + 0.5) * rect.sw / cols)));
+            var y = Math.min(H - 1, Math.max(0, rect.sy + Math.floor((gy + 0.5) * rect.sh / rows)));
+            var i = (y * W + x) * 4, b = data[i], g = data[i + 1], r = data[i + 2];
+            var lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            var sat = Math.max(r, g, b) - Math.min(r, g, b);
+            if (lum < 80) f.dark++;
+            if (lum > 170) f.bright++;
+            if (sat > 90 && lum > 50) f.sat++;
+            var key = (r >> 5) + ',' + (g >> 5) + ',' + (b >> 5);
+            f.colours[key] = (f.colours[key] || 0) + 1;
+            if (f.colours[key] > f.modal) f.modal = f.colours[key];
+            f.n++;
+        }
+        f.dark /= f.n; f.bright /= f.n; f.sat /= f.n; f.modal /= f.n;
+        delete f.colours;
+        return f;
+    }
+    var turn = sample(hudCropRect(cfg, 'turn'), 32, 20);
+    var map = sample(hudCropRect(cfg, 'map'), 32, 20);
+    // icon-grid signature over the whole content area: saturated-bright
+    // samples in several horizontal bands (home screen icon rows)
+    var x0 = cfg.sidebarCrop ? Math.max(0, Math.min(480, cfg.sidebarWidth | 0)) : 0;
+    var bands = [0, 0, 0, 0, 0, 0], bandN = [0, 0, 0, 0, 0, 0];
+    for (var gy = 0; gy < 24; gy++) for (var gx = 0; gx < 48; gx++) {
+        var x = Math.min(W - 1, x0 + Math.floor((gx + 0.5) * (W - x0) / 48));
+        var y = Math.min(H - 1, Math.floor((gy + 0.5) * H / 24));
+        var i = (y * W + x) * 4, b = data[i], g = data[i + 1], r = data[i + 2];
+        var lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        var band = Math.min(5, Math.floor(gy / 4));
+        bandN[band]++;
+        if (Math.max(r, g, b) - Math.min(r, g, b) > 90 && lum > 60) bands[band]++;
+    }
+    var iconRows = 0;
+    for (var bi = 0; bi < 6; bi++) if (bands[bi] / bandN[bi] > 0.03) iconRows++;
+    return { turn: turn, map: map, iconRows: iconRows,
+             satAll: (turn.sat + map.sat) / 2 };
+}
+/* HUD auto show/hide hysteresis: navLikely alone flickers at the boundary.
+ * Require 3 consecutive agreeing captures to switch, and hold a shown HUD
+ * at least 4 s. Pure state machine for tests. */
 function navGate(state, likely, now) {
     state = state || { shown: false, streak: 0, since: 0 };
     if (likely === state.shown) { state.streak = 0; return state; }
@@ -387,16 +434,12 @@ function navGate(state, likely, now) {
     return state;
 }
 function navLikely(img, cfg) {
-    var t = hudCropRect(cfg, 'turn'), dark = 0, n = 0, data = img.data, W = img.width;
-    for (var gy = 0; gy < 10; gy++) for (var gx = 0; gx < 16; gx++) {
-        var x = Math.min(W - 1, t.sx + Math.floor((gx + 0.5) * t.sw / 16));
-        var y = Math.min(img.height - 1, t.sy + Math.floor((gy + 0.5) * t.sh / 10));
-        var i = (y * W + x) * 4;
-        var lum = 0.299 * data[i + 2] + 0.587 * data[i + 1] + 0.114 * data[i]; // BGRA
-        if (lum < 80) dark++;
-        n++;
-    }
-    return dark / n > 0.35;
+    var f = navFeatures(img, cfg), t = f.turn;
+    var card = t.dark >= 0.40 && t.modal >= 0.28 &&
+               t.bright >= 0.015 && t.bright <= 0.40 && t.sat <= 0.20;
+    var mapOk = f.map.sat <= 0.22;
+    var iconGrid = f.iconRows >= 2 && f.satAll >= 0.07;
+    return card && mapOk && !iconGrid;
 }
 /* Crush dark luma to pure black in a YUV420 atlas (HUD black = transparent).
  * Chroma of crushed 2x2 blocks goes neutral so no colour halo remains. */
@@ -741,7 +784,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.4', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.5', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {
@@ -830,4 +873,4 @@ mkdirp(path.dirname(STATUS_PATH));
 }
 
 if (require.main === module) main();
-module.exports = { gateFront: gateFront, dockLikely: dockLikely, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };
+module.exports = { gateFront: gateFront, dockLikely: dockLikely, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, navFeatures: navFeatures, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };

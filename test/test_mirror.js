@@ -102,11 +102,58 @@ var hg = m.hudGeometry(hcfg);
 assert.ok(Math.abs(m.hudBytes(0) / 1048576 - 0.43) < 0.02, 'hud top ' + m.hudBytes(0));
 assert.ok(m.mapLadderBytes(0, 'crop') + m.hudBytes(0) < 5.2 * 1048576, 'total under ceiling');
 for (var hi = 1; hi < m.HUD_LADDER.length; hi++) assert.ok(m.hudBytes(hi) < m.hudBytes(hi - 1));
-// nav heuristic: dark turn card -> nav; bright screen -> not nav
-var darkData = Buffer.alloc(W * H * 4, 30);
-assert.strictEqual(m.navLikely({ width: W, height: H, bgr: true, data: darkData }, hcfg), true);
+// nav heuristic (0.4.5 multi-feature): synthetic frames
 var brightData = Buffer.alloc(W * H * 4, 220);
-assert.strictEqual(m.navLikely({ width: W, height: H, bgr: true, data: brightData }, hcfg), false);
+var darkData = Buffer.alloc(W * H * 4, 30);
+function synthFrame(fill, rects) {
+    var d = Buffer.alloc(W * H * 4);
+    function paint(x, y, w, h, rgb) {
+        for (var yy = Math.max(0, y); yy < Math.min(H, y + h); yy++)
+            for (var xx = Math.max(0, x); xx < Math.min(W, x + w); xx++) {
+                var i = (yy * W + xx) * 4;
+                d[i] = rgb[2]; d[i + 1] = rgb[1]; d[i + 2] = rgb[0]; d[i + 3] = 255;
+            }
+    }
+    paint(0, 0, W, H, fill);
+    (rects || []).forEach(function (r) { paint(r[0], r[1], r[2], r[3], r[4]); });
+    return { width: W, height: H, bgr: true, data: d };
+}
+// nav: dark-green uniform turn card + white arrow/text, light low-sat map + route line
+var navFrame = synthFrame([225, 228, 220], [
+    [140, 24, 510, 300, [8, 62, 44]],            // turn card block
+    [220, 80, 90, 120, [245, 245, 245]],         // arrow
+    [360, 90, 220, 42, [245, 245, 245]],         // distance text
+    [360, 160, 180, 30, [230, 230, 230]],
+    [700, 0, 1120, 720, [232, 234, 226]],        // map body
+    [900, 0, 26, 720, [70, 130, 240]],           // route line (thin, saturated)
+    [700, 300, 1120, 18, [200, 202, 196]]        // road
+]);
+assert.strictEqual(m.navLikely(navFrame, hcfg), true, 'nav frame shows HUD ' + JSON.stringify(m.navFeatures(navFrame, hcfg)));
+// night nav: dark card + dark low-sat map still shows
+var nightNav = synthFrame([28, 32, 40], [
+    [140, 24, 510, 300, [6, 52, 38]],
+    [220, 80, 90, 120, [245, 245, 245]],
+    [360, 90, 220, 42, [245, 245, 245]],
+    [700, 0, 1120, 720, [30, 36, 46]],
+    [900, 0, 26, 720, [70, 130, 240]]
+]);
+assert.strictEqual(m.navLikely(nightNav, hcfg), true, 'night nav shows HUD');
+// home screen: dark blue wallpaper + saturated icon grid (the 0.4.4 false trigger)
+var homeRects = [], iconCols = [[40, 200, 80], [245, 245, 245], [60, 170, 90], [50, 210, 110], [240, 120, 160], [90, 90, 200], [240, 180, 40], [200, 60, 60]];
+for (var row = 0; row < 2; row++) for (var col = 0; col < 5; col++)
+    homeRects.push([330 + col * 300, 110 + row * 300, 150, 150, iconCols[(row * 5 + col) % iconCols.length]]);
+var homeFrame = synthFrame([18, 34, 86], homeRects);
+assert.strictEqual(m.navLikely(homeFrame, hcfg), false, 'home grid hides HUD ' + JSON.stringify(m.navFeatures(homeFrame, hcfg)));
+// music page: saturated album art + bright controls
+var musicFrame = synthFrame([24, 24, 30], [
+    [300, 90, 520, 520, [210, 70, 130]],
+    [950, 180, 700, 60, [240, 240, 240]],
+    [950, 420, 700, 26, [120, 120, 130]]
+]);
+assert.strictEqual(m.navLikely(musicFrame, hcfg), false, 'music page hides HUD');
+// dark wallpaper only: no card text structure
+assert.strictEqual(m.navLikely(synthFrame([16, 28, 70], []), hcfg), false, 'dark wallpaper hides HUD');
+assert.strictEqual(m.navLikely({ width: W, height: H, bgr: true, data: brightData }, hcfg), false, 'bright screen hides HUD');
 // crush: dark luma -> 0, chroma neutral; bright untouched
 var ca = Buffer.alloc(8 * 8 * 1.5, 200);
 for (var ci = 0; ci < 64; ci++) ca[ci] = ci < 32 ? 30 : 200;
