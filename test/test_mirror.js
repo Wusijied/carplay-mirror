@@ -165,7 +165,11 @@ var hatlas = m.toHUDAtlas(hudImg, hcfg, 448, 224, null, {});
 assert.strictEqual(hatlas.length, 448 * 224 * 1.5);
 assert.strictEqual(hatlas[0], 0, 'rounded corner black');
 assert.ok(hatlas[112 * 448 + 400] > 150, 'map crop painted bright Y=' + hatlas[112 * 448 + 400]);
-assert.strictEqual(hatlas[223 * 448 + 10], 0, 'bottom-left (BMW speed) stays black');
+assert.ok(hatlas[200 * 448 + 10] > 150, 'bottom-left painted (0.4.11 no mask) Y=' + hatlas[200 * 448 + 10]);
+// 0.4.11 whole interface: src = content rect, contain aspect preserved
+assert.deepStrictEqual(m.hudSrcRect(hcfg), { sx: 140, sy: 0, sw: 1780, sh: 720 });
+assert.ok(Math.abs(hg.map.dw / hg.map.dh - 1780 / 720) < 0.02, 'hud contain aspect ' + hg.map.dw + 'x' + hg.map.dh);
+assert.strictEqual(hg.map.dw, m.HUD_WIN.w, 'hud whole interface full width');
 // perf: HUD composite
 var t2 = Date.now(), N3 = 20, hscratch = {};
 for (var k3 = 0; k3 < N3; k3++) hatlas = m.toHUDAtlas(hudImg, hcfg, 448, 224, hatlas, hscratch);
@@ -380,20 +384,20 @@ var hcfg6 = m.hudDefaults(), hg6 = m.hudGeometry(hcfg6);
 assert.strictEqual(hg6.turn, undefined, 'no turn rect in HUD geometry');
 assert.strictEqual(hg6.map.dw, m.HUD_WIN.w, 'default HUD map full window width');
 assert.strictEqual(hg6.map.dx, m.HUD_WIN.x, 'no left offset');
-var src6b = m.hudMapSrcRect(hcfg6, hg6.map);
-assert.ok(Math.abs(hg6.map.dw / hg6.map.dh - src6b.sw / src6b.sh) < 0.02, 'map aspect preserved ' + src6b.sw + 'x' + src6b.sh);
+var src6b = m.hudSrcRect(hcfg6);
+assert.deepStrictEqual(src6b, { sx: 140, sy: 0, sw: 1780, sh: 720 }, '0.4.11 whole interface src');
+assert.ok(Math.abs(hg6.map.dw / hg6.map.dh - src6b.sw / src6b.sh) < 0.02, 'whole-interface aspect preserved ' + src6b.sw + 'x' + src6b.sh);
 var seamAtlas = m.toHUDAtlas({ width: W, height: H, bgr: true, data: brightData }, hcfg6, 448, 224, null, {});
 var seamRow = 60 * 448; // above BMW corner (mask starts ~y108)
 for (var sx6 = 10; sx6 <= 440; sx6 += 10)
     assert.ok(seamAtlas[seamRow + sx6] > 150, 'full-width column ' + sx6 + ' painted Y=' + seamAtlas[seamRow + sx6]);
 assert.ok(seamAtlas[200 * 448 + 400] > 150, 'bottom-right painted');
-assert.strictEqual(seamAtlas[200 * 448 + 40], 0, 'bottom-left BMW speed corner masked black');
-assert.strictEqual(seamAtlas[223 * 448 + 100], 0, 'bottom-left masked to edge');
+assert.ok(seamAtlas[200 * 448 + 40] > 150, '0.4.11 bottom-left painted, no mask');
 // smaller size centres, still aspect-true src
 var hcfg6s = m.hudDefaults(); hcfg6s.sizePct = 50;
 var hg6s = m.hudGeometry(hcfg6s);
 assert.strictEqual(hg6s.map.dw, 280); assert.ok(hg6s.map.dx > m.HUD_WIN.x, '50% centred');
-console.log('0.4.9 HUD full-width tests passed');
+console.log('0.4.11 HUD whole-interface tests passed');
 
 // 0.4.7: strict HUD auto — saturated red music page vetoed + instant hide
 var redMusic = synthFrame([235, 235, 235], [

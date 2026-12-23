@@ -21,13 +21,11 @@
  * (0.4.3-0.4.9): in-car the picture shifted right with a ~416-src_x px
  * black block on the left of every theme hole. Theme host src rects are
  * slot pixels; with no theme the stock central Map view shows the slot.
- * HUD (0.3.0, map-only since 0.4.8, full-width since 0.4.9): target
- * 'hud' (800x480 slot 0x323) gets only the map crop on black (HUD black
- * = transparent), spanning the whole visible width — Gaode already
- * sends its own turn card to the factory HUD, so no turn-card crop is
- * composited (it is still sampled for nav detection only). Only the
- * bottom-left factory speed/limit corner is masked back to black.
- * Never the whole interface. See hudConfig/navLikely below.
+ * HUD (0.3.0; whole interface since 0.4.11, user request): target
+ * 'hud' (800x480 slot 0x323) gets the WHOLE CarPlay interface (dock
+ * cropped per sidebar setting) contain-fit into the visible window —
+ * no half-map crop, no bottom-left mask. Turn/map crops are still
+ * sampled for nav detection only (auto shows only while navigating).
  * Sidebar (0.3.1): the CarPlay dock/status sidebar is cropped off the left
  * of the capture before scaling (default 140 px, sidebar:width:N to tune,
  * sidebar:on keeps it). The base project's Dashboard crop starts at x=140
@@ -388,12 +386,20 @@ function hudDefaults() {
  * corner is masked to black in toHUDAtlas so BMW speed/limit shows. */
 function hudGeometry(cfg) {
     var k = Math.max(30, Math.min(100, cfg.sizePct)) / 100;
-    var w = Math.round(HUD_WIN.w * k), h = Math.round(HUD_WIN.h * k);
+    var src = hudSrcRect(cfg);
+    var scale = Math.min(HUD_WIN.w * k / src.sw, HUD_WIN.h * k / src.sh);
+    var w = Math.round(src.sw * scale), h = Math.round(src.sh * scale);
     var x = HUD_WIN.x + Math.round((HUD_WIN.w - w) / 2) + cfg.dx;
     var y = HUD_WIN.y + Math.round((HUD_WIN.h - h) / 2) + cfg.dy;
     x = Math.max(HUD_WIN.x, Math.min(HUD_WIN.x + HUD_WIN.w - w, x));
     y = Math.max(HUD_WIN.y, Math.min(HUD_WIN.y + HUD_WIN.h - h, y));
     return { map: { dx: x, dy: y, dw: w, dh: h } };
+}
+/* HUD source (0.4.11): whole CarPlay interface, dock cropped per sidebar
+ * setting — same content rect as the cluster mirror. Contain-fit into
+ * the HUD window by hudGeometry, nothing of the interface cut off. */
+function hudSrcRect(cfg) {
+    return contentRect({ crop: cfg.sidebarCrop, width: cfg.sidebarWidth });
 }
 /* Src crop for display: same centre/width as the map crop, height
  * trimmed so src aspect == dst aspect (560x280 -> 1120x560, centred
@@ -527,7 +533,7 @@ function toHUDAtlas(img, cfg, vw, vh, atlas, scratch) {
     atlas.fill(128, vw * vh);
     var geo = hudGeometry(cfg);
     var parts = [
-        { src: hudMapSrcRect(cfg, geo.map), dst: geo.map } // map only, full width (0.4.9): no turn card, no seam, no left black
+        { src: hudSrcRect(cfg), dst: geo.map } // whole interface contain (0.4.11): no half crop, no mask
     ];
     scratch = scratch || {};
     parts.forEach(function (part, pi) {
@@ -569,17 +575,6 @@ function toHUDAtlas(img, cfg, vw, vh, atlas, scratch) {
             }
         }
     });
-    // mask BMW speed/limit corner back to black (full-width map would
-    // paint over it; HUD black = transparent, factory items show)
-    var bx0 = Math.max(0, Math.round((HUD_BMW.x0 - HUD_WIN.x) * vw / HUD_WIN.w));
-    var bx1 = Math.min(vw, Math.round((HUD_BMW.x1 - HUD_WIN.x) * vw / HUD_WIN.w));
-    var by0 = Math.max(0, Math.round((HUD_BMW.y0 - HUD_WIN.y) * vh / HUD_WIN.h));
-    for (var by = by0; by < vh; by++) atlas.fill(0, by * vw + bx0, by * vw + bx1);
-    var cbase = vw * vh, chw = vw >> 1;
-    for (var bcy = by0 >> 1; bcy < (vh >> 1); bcy++) {
-        atlas.fill(128, cbase + bcy * vw + (bx0 >> 1), cbase + bcy * vw + (bx1 >> 1));
-        atlas.fill(128, cbase + bcy * vw + chw + (bx0 >> 1), cbase + bcy * vw + chw + (bx1 >> 1));
-    }
     // rounded corners: blacken a small radius at the frame corners
     var R = Math.round(vw * 0.04);
     for (var yy = 0; yy < R; yy++) for (var xx = 0; xx < R; xx++) {
@@ -954,7 +949,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.10', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.11', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {
@@ -1057,4 +1052,4 @@ mkdirp(path.dirname(STATUS_PATH));
 }
 
 if (require.main === module) main();
-module.exports = { gateFront: gateFront, dockLikely: dockLikely, dockFeatures: dockFeatures, frontVerdict: frontVerdict, frontGate: frontGate, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, hudMapSrcRect: hudMapSrcRect, navLikely: navLikely, navVeto: navVeto, navFeatures: navFeatures, toMapAtlas: toMapAtlas, mapLayerRect: mapLayerRect, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };
+module.exports = { gateFront: gateFront, dockLikely: dockLikely, dockFeatures: dockFeatures, frontVerdict: frontVerdict, frontGate: frontGate, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, hudMapSrcRect: hudMapSrcRect, hudSrcRect: hudSrcRect, navLikely: navLikely, navVeto: navVeto, navFeatures: navFeatures, toMapAtlas: toMapAtlas, mapLayerRect: mapLayerRect, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };
