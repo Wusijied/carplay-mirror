@@ -275,8 +275,10 @@ assert.strictEqual(m.cleanConfig({}).hudBrightness, 100);
 assert.strictEqual(m.cleanConfig({ brightness: 999, hudBrightness: 1 }).brightness, 150);
 assert.strictEqual(m.cleanConfig({ brightness: 999, hudBrightness: 1 }).hudBrightness, 50);
 assert.strictEqual(m.configDefaults().brightness, 100);
-// map layer origin = theme MAP_SLOT (416,120): host src rects are slot pixels
-assert.strictEqual(m.MAP_X, 416); assert.strictEqual(m.MAP_Y, 120);
+// map layer origin = map target origin (0,0): slot itself sits at panel
+// (416,120) via cluster-render; x=416 inside slot double-counted offset
+// (in-car picture right-shifted, black left block = 416-src_x px)
+assert.strictEqual(m.MAP_X, 0); assert.strictEqual(m.MAP_Y, 0);
 var src3 = require('fs').readFileSync(__dirname + '/../native/carplay-mirror/mirror.js', 'utf8');
 assert.ok(src3.indexOf('mapLayerRect()') >= 0, '0.4.7 map layer always full MAP_SLOT');
 assert.ok(src3.indexOf('host retry') >= 0, 'host retry fallback present');
@@ -409,7 +411,7 @@ assert.strictEqual(m.navLikely(navFrame, hcfg), true, 'strict: day nav shows');
 assert.strictEqual(m.navLikely(nightNav, hcfg), true, 'strict: night nav shows');
 assert.strictEqual(m.navLikely(homeFrame, hcfg), false, 'strict: home hides');
 // 0.4.7: map layer always full slot; contain letterbox inside atlas, centred
-assert.deepStrictEqual(m.mapLayerRect(), { x: 416, y: 120, w: 1088, h: 480, vw: 1088, vh: 480 });
+assert.deepStrictEqual(m.mapLayerRect(), { x: 0, y: 0, w: 1088, h: 480, vw: 1088, vh: 480 });
 m.MAP_LADDER.concat(m.MAP_FILL_LADDER).forEach(function (l) {
     assert.strictEqual(l[0], 1088); assert.strictEqual(l[1], 480, 'every rung full slot');
 });
@@ -430,3 +432,35 @@ assert.ok(fatlas7[2 * 1088 + 2] > 150 && fatlas7[477 * 1088 + 1085] > 150, 'fill
 // HUD aspect chain: layer/window/atlas ratios all 2:1, rects match crops
 assert.ok(Math.abs(m.HUD_WIN.w / m.HUD_WIN.h - 448 / 224) < 0.001, 'HUD window/atlas aspect');
 console.log('0.4.7 strict HUD + map slot alignment tests passed');
+
+// 0.4.10 host alignment: simulate theme _mapHostRect src crops (Aero hole
+// 640,215,640x445 no aim; Cavallino 1100,40,680x505 aim .5,.5) over a
+// bright full-slot atlas; every hole pixel must be picture, no black left
+function hostSrc(hole, inset, aim) {
+    var r = { x: hole[0] + inset, y: hole[1] + inset, w: hole[2] - 2 * inset, h: hole[3] - 2 * inset };
+    if (aim) {
+        var aspect = r.w / r.h;
+        var sw = Math.min(1088 / 2 / Math.max(aim[0], 1 - aim[0]), 480 / 2 / Math.max(aim[1], 1 - aim[1]) * aspect);
+        r.src_w = Math.round(sw); r.src_h = Math.round(sw / aspect);
+        r.src_x = Math.max(0, Math.min(1088 - r.src_w, Math.round(544 - aim[0] * sw)));
+        r.src_y = Math.max(0, Math.min(480 - r.src_h, Math.round(240 - aim[1] * sw / aspect)));
+    } else {
+        var k = Math.max(1, r.w / 1088, r.h / 480);
+        r.src_w = Math.min(1088, Math.round(r.w / k)); r.src_h = Math.min(480, Math.round(r.h / k));
+        var clamp = function (v, hi) { return Math.max(0, Math.min(hi, Math.round(v))); };
+        r.src_x = clamp(r.x + r.w / 2 - 416 - r.src_w / 2, 1088 - r.src_w);
+        r.src_y = clamp(r.y + r.h / 2 - 120 - r.src_h / 2, 480 - r.src_h);
+    }
+    return r;
+}
+[['crop'], ['contain']].forEach(function (md) {
+    var at = m.toMapAtlas({ width: W, height: H, bgr: true, data: brightData }, m.geometry(md[0], 'map')[0], null, {}, 100);
+    [[640, 215, 640, 445], null, [1100, 40, 680, 505], [0.5, 0.5]].reduce(function (acc, v, i, a) { if (i % 2 === 0) acc.push([v, a[i + 1]]); return acc; }, [])
+    .forEach(function (pair) {
+        var r = hostSrc(pair[0], 0, pair[1]);
+        for (var yy = Math.max(r.src_y + 5, 25); yy < Math.min(r.src_y + r.src_h - 5, 455); yy += 40) // contain letterbox rows excluded
+            for (var xx = r.src_x + 2; xx < r.src_x + r.src_w - 2; xx += 40)
+                assert.ok(at[yy * 1088 + xx] > 150, md[0] + ' hole ' + pair[0] + ' pixel ' + xx + ',' + yy + ' painted');
+    });
+});
+console.log('0.4.10 map host alignment tests passed');

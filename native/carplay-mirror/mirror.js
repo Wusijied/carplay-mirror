@@ -15,9 +15,12 @@
  * Brightness (0.4.3): cluster/HUD luma gain 50-150% (config brightness /
  * hudBrightness, default 100). HUD gain applies AFTER black crush with a
  * linear LUT (0->0, chroma 128->128) so HUD black stays pure black.
- * Map layer sits at MAP_SLOT origin (416,120) like waze-on-cluster's
- * producer layer: the theme host crops src rects in slot pixels, and with
- * no theme running the stock central Map view shows the slot as fallback.
+ * Map layer sits at the map target's own origin (0,0), full slot
+ * 1088x480: cluster-render places the slot at MAP_SLOT (416,120) on the
+ * panel itself. Sending x=416 inside the slot double-counted the offset
+ * (0.4.3-0.4.9): in-car the picture shifted right with a ~416-src_x px
+ * black block on the left of every theme hole. Theme host src rects are
+ * slot pixels; with no theme the stock central Map view shows the slot.
  * HUD (0.3.0, map-only since 0.4.8, full-width since 0.4.9): target
  * 'hud' (800x480 slot 0x323) gets only the map crop on black (HUD black
  * = transparent), spanning the whole visible width — Gaode already
@@ -48,7 +51,7 @@ var PANEL_W = 1920, PANEL_H = 720;
 var GEAR = { x0: 1380, x1: 1460, y0: 652 };          // keep uncovered (black-box guard)
 var CTL_SOCK = '/dev/shm/carplay-mirror/ctl.sock';
 var MAP_W = 1088, MAP_H = 480;                       // cluster-render map slot
-var MAP_X = 416, MAP_Y = 120;                        // slot origin on the panel (theme MAP_SLOT; waze producer layer sits here)
+var MAP_X = 0, MAP_Y = 0;                            // producer origin inside map target; slot sits at panel (416,120) via cluster-render
 var STATUS_PATH = '/run/waze-on-cluster/status.json'; // theme waze.js reads this
 /* Persisted config (0.4.0): the settings app pushes its whole config over the
  * control socket; we save it here (root-writable, survives reboot) and load
@@ -115,7 +118,7 @@ function ladderBytes(i) { var l = LADDER[i]; return l[0] * l[1] * 1.5 * l[2]; }
  * Fill top rung 1088x480@6fps = 4.49 MB/s, under the ~5.5 ceiling with
  * headroom; contain top rung 1088x408@5fps = 3.18 MB/s. */
 /* 0.4.7: map atlas is ALWAYS the full slot 1088x480, every rung.
- * Theme host src rects are slot pixels (MAP_SLOT 416,120,1088,480);
+ * Theme host src rects are slot pixels (slot 1088x480 at panel 416,120);
  * a smaller/offset layer (old contain 1088x408 at y+36, lower rungs
  * 960x424...) made the host crop misalign: picture shifted right,
  * black on the left in-car. Degrade by fps only, never by pixels.
@@ -816,7 +819,7 @@ mkdirp(path.dirname(STATUS_PATH));
      * rebuild layers once per 30 s so a fresh producer layer re-offers itself.
      * Cooldown keeps this far from the old 3 s rebuild flicker. If the theme
      * app is not running at all, no host exists: the slot still shows in the
-     * stock central Map view (layer sits at MAP_SLOT origin). */
+     * stock central Map view (slot placed by cluster-render). */
     setInterval(function () {
         if (!cr || !enabled || !effFront() || target !== 'map' || hosted) return;
         var now = Date.now();
@@ -842,7 +845,7 @@ mkdirp(path.dirname(STATUS_PATH));
         var geos = geometry(mode, target, sidebar);
         geos.forEach(function (geo) {
             var vs = layerVideoSize(geo, ladderIdx, target, mode);
-            // map: layer is ALWAYS the full slot (416,120,1088x480) so theme
+            // map: layer is ALWAYS the full slot at target origin (0,0,1088x480) so theme
             // host src rects (slot pixels) align; contain letterbox is inside atlas
             var mr = target === 'map' ? mapLayerRect() : null;
             var opts = mr ? { target: target, x: mr.x, y: mr.y, w: mr.w, h: mr.h, vw: mr.vw, vh: mr.vh, fps: ladderFor(target, mode)[ladderIdx][2] }
@@ -951,7 +954,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.9', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.10', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {
