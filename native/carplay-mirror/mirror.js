@@ -18,10 +18,12 @@
  * Map layer sits at MAP_SLOT origin (416,120) like waze-on-cluster's
  * producer layer: the theme host crops src rects in slot pixels, and with
  * no theme running the stock central Map view shows the slot as fallback.
- * HUD (0.3.0, map-only since 0.4.8): target 'hud' (800x480 slot 0x323)
- * gets only the map crop on black (HUD black = transparent) — Gaode
- * already sends its own turn card to the factory HUD, so no turn-card
- * crop is composited (it is still sampled for nav detection only).
+ * HUD (0.3.0, map-only since 0.4.8, full-width since 0.4.9): target
+ * 'hud' (800x480 slot 0x323) gets only the map crop on black (HUD black
+ * = transparent), spanning the whole visible width — Gaode already
+ * sends its own turn card to the factory HUD, so no turn-card crop is
+ * composited (it is still sampled for nav detection only). Only the
+ * bottom-left factory speed/limit corner is masked back to black.
  * Never the whole interface. See hudConfig/navLikely below.
  * Sidebar (0.3.1): the CarPlay dock/status sidebar is cropped off the left
  * of the capture before scaling (default 140 px, sidebar:width:N to tune,
@@ -335,7 +337,7 @@ function sharpenY(atlas, vw, vh, amount) {
 }
 
 
-/* ---- HUD map only (0.3.0; turn card dropped 0.4.8) ----
+/* ---- HUD map only (0.3.0; turn card dropped 0.4.8; full-width 0.4.9) ----
  * Interface facts (read-only reference, reimplemented here; no GPL code):
  * cluster-render target 'hud' is slot 0x323 on an 800x480 canvas; the part
  * seen through the windshield is about x120..680, y100..380, and BMW's own
@@ -344,9 +346,12 @@ function sharpenY(atlas, vw, vh, amount) {
  * map scales to ~57% of HUD width, rounds corners, crushes the night
  * background to black (HUD black shows as nothing), yields to BMW popups,
  * and auto-disables after cluster restarts; we mirror those behaviours.
- * Layout here: one video layer over the visible window; map crop only
- * (right side, aspect-true), everything else black so BMW HUD items
- * (incl. Gaode's own factory turn card) and the road show through. Video 448x224@3fps = 0.43 MB/s; with map fill
+ * Layout here: one video layer over the visible window; map crop only,
+ * full window width (0.4.9 — right-half-only left the left half empty
+ * in-car, factory turn card did not appear there either), aspect-true
+ * via a vertically trimmed src crop; only BMW's bottom-left speed/
+ * limit corner is masked black so it and the road show through.
+ * Video 448x224@3fps = 0.43 MB/s; with map fill
  * 4.49 MB/s the total is ~4.92 MB/s, under the ~5.5 ceiling. Budget events
  * degrade the HUD ladder first, then the cluster ladder. */
 var HUD_W = 800, HUD_H = 480;
@@ -373,27 +378,29 @@ function hudDefaults() {
     };
 }
 /* Display rect inside the HUD window (window coords, before size/pos):
- * map only (0.4.8 — Gaode's own turn card already reaches the factory
- * HUD, so compositing ours duplicated it and caused the seam). Map src
- * 1120x720 -> 330x212 aspect-true, right side, vertically centred;
- * bottom-left stays black for BMW's speed. Rect is clamped inside the
- * window and out of HUD_BMW. */
+ * map only, full width (0.4.9). Default size 100% = whole visible
+ * window 560x280 (atlas 448x224); smaller sizes centre in the window.
+ * Aspect is kept by trimming the src crop vertically (hudMapSrcRect),
+ * never by stretching. The rect itself may overlap HUD_BMW; that
+ * corner is masked to black in toHUDAtlas so BMW speed/limit shows. */
 function hudGeometry(cfg) {
     var k = Math.max(30, Math.min(100, cfg.sizePct)) / 100;
-    function place(r) {
-        var w = Math.round(r.w * k), h = Math.round(r.h * k);
-        var x = HUD_WIN.x + Math.round(r.x * k) + cfg.dx;
-        var y = HUD_WIN.y + Math.round(r.y * k) + cfg.dy;
-        x = Math.max(HUD_WIN.x, Math.min(HUD_WIN.x + HUD_WIN.w - w, x));
-        y = Math.max(HUD_WIN.y, Math.min(HUD_WIN.y + HUD_WIN.h - h, y));
-        return { dx: x, dy: y, dw: w, dh: h };
-    }
-    var map = place({ x: 230, y: 34, w: 330, h: 212 });
-    // never paint over BMW's speed corner: lift/shrink out of it
-    if (map.dx < HUD_BMW.x1 && map.dx + map.dw > HUD_BMW.x0 && map.dy + map.dh > HUD_BMW.y0) {
-        map.dh = Math.max(40, HUD_BMW.y0 - map.dy);
-    }
-    return { map: map };
+    var w = Math.round(HUD_WIN.w * k), h = Math.round(HUD_WIN.h * k);
+    var x = HUD_WIN.x + Math.round((HUD_WIN.w - w) / 2) + cfg.dx;
+    var y = HUD_WIN.y + Math.round((HUD_WIN.h - h) / 2) + cfg.dy;
+    x = Math.max(HUD_WIN.x, Math.min(HUD_WIN.x + HUD_WIN.w - w, x));
+    y = Math.max(HUD_WIN.y, Math.min(HUD_WIN.y + HUD_WIN.h - h, y));
+    return { map: { dx: x, dy: y, dw: w, dh: h } };
+}
+/* Src crop for display: same centre/width as the map crop, height
+ * trimmed so src aspect == dst aspect (560x280 -> 1120x560, centred
+ * vertically on the map body). Detection still samples the full crop. */
+function hudMapSrcRect(cfg, dst) {
+    var r = hudCropRect(cfg, 'map');
+    var sh = Math.min(r.sh, Math.round(r.sw * dst.dh / dst.dw));
+    var sw = Math.min(r.sw, Math.round(sh * dst.dw / dst.dh));
+    return { sx: r.sx + Math.round((r.sw - sw) / 2),
+             sy: r.sy + Math.round((r.sh - sh) / 2), sw: sw, sh: sh };
 }
 /* Effective HUD crop rect: when the sidebar is cropped, HUD crops must not
  * include it — shift/clamp the left edge to the content start (default turn
@@ -517,7 +524,7 @@ function toHUDAtlas(img, cfg, vw, vh, atlas, scratch) {
     atlas.fill(128, vw * vh);
     var geo = hudGeometry(cfg);
     var parts = [
-        { src: hudCropRect(cfg, 'map'), dst: geo.map } // map only (0.4.8): no turn card, no seam
+        { src: hudMapSrcRect(cfg, geo.map), dst: geo.map } // map only, full width (0.4.9): no turn card, no seam, no left black
     ];
     scratch = scratch || {};
     parts.forEach(function (part, pi) {
@@ -559,6 +566,17 @@ function toHUDAtlas(img, cfg, vw, vh, atlas, scratch) {
             }
         }
     });
+    // mask BMW speed/limit corner back to black (full-width map would
+    // paint over it; HUD black = transparent, factory items show)
+    var bx0 = Math.max(0, Math.round((HUD_BMW.x0 - HUD_WIN.x) * vw / HUD_WIN.w));
+    var bx1 = Math.min(vw, Math.round((HUD_BMW.x1 - HUD_WIN.x) * vw / HUD_WIN.w));
+    var by0 = Math.max(0, Math.round((HUD_BMW.y0 - HUD_WIN.y) * vh / HUD_WIN.h));
+    for (var by = by0; by < vh; by++) atlas.fill(0, by * vw + bx0, by * vw + bx1);
+    var cbase = vw * vh, chw = vw >> 1;
+    for (var bcy = by0 >> 1; bcy < (vh >> 1); bcy++) {
+        atlas.fill(128, cbase + bcy * vw + (bx0 >> 1), cbase + bcy * vw + (bx1 >> 1));
+        atlas.fill(128, cbase + bcy * vw + chw + (bx0 >> 1), cbase + bcy * vw + chw + (bx1 >> 1));
+    }
     // rounded corners: blacken a small radius at the frame corners
     var R = Math.round(vw * 0.04);
     for (var yy = 0; yy < R; yy++) for (var xx = 0; xx < R; xx++) {
@@ -933,7 +951,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.8', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.9', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {
@@ -1036,4 +1054,4 @@ mkdirp(path.dirname(STATUS_PATH));
 }
 
 if (require.main === module) main();
-module.exports = { gateFront: gateFront, dockLikely: dockLikely, dockFeatures: dockFeatures, frontVerdict: frontVerdict, frontGate: frontGate, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, navVeto: navVeto, navFeatures: navFeatures, toMapAtlas: toMapAtlas, mapLayerRect: mapLayerRect, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };
+module.exports = { gateFront: gateFront, dockLikely: dockLikely, dockFeatures: dockFeatures, frontVerdict: frontVerdict, frontGate: frontGate, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, hudMapSrcRect: hudMapSrcRect, navLikely: navLikely, navVeto: navVeto, navFeatures: navFeatures, toMapAtlas: toMapAtlas, mapLayerRect: mapLayerRect, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };

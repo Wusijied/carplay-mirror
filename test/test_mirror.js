@@ -95,8 +95,7 @@ var hg = m.hudGeometry(hcfg);
 [ hg.map ].forEach(function (r) {
     assert.ok(r.dx >= m.HUD_WIN.x && r.dy >= m.HUD_WIN.y, 'hud rect in window');
     assert.ok(r.dx + r.dw <= m.HUD_WIN.x + m.HUD_WIN.w && r.dy + r.dh <= m.HUD_WIN.y + m.HUD_WIN.h, 'hud rect fits window');
-    var coversBmw = r.dx < m.HUD_BMW.x1 && r.dx + r.dw > m.HUD_BMW.x0 && r.dy + r.dh > m.HUD_BMW.y0;
-    assert.ok(!coversBmw, 'hud rect must not cover BMW speed corner');
+    // 0.4.9 full-width rect may overlap BMW corner; atlas masks it (below)
 });
 // bandwidth: map fill top + HUD top under 5.5 MB/s ceiling with headroom
 assert.ok(Math.abs(m.hudBytes(0) / 1048576 - 0.43) < 0.02, 'hud top ' + m.hudBytes(0));
@@ -372,19 +371,27 @@ assert.ok(src6.indexOf('fallbackArmed') >= 0 && src6.indexOf('25000') >= 0, 'fal
 assert.ok(src6.indexOf("frontSource: frontSource()") >= 0, 'diag front source');
 console.log('0.4.6 foreground verdict/hysteresis tests passed');
 
-// 0.4.8 HUD map-only: no turn card composited (Gaode sends its own to
-// the factory HUD), single map rect aspect-true, no seam column
+// 0.4.9 HUD map full-width: no turn card, map spans whole HUD width
+// (448 atlas), aspect kept via trimmed src, only bottom-left BMW
+// speed/limit corner masked black, no left black half
 var hcfg6 = m.hudDefaults(), hg6 = m.hudGeometry(hcfg6);
-var mapCrop6 = m.hudCropRect(hcfg6, 'map');
 assert.strictEqual(hg6.turn, undefined, 'no turn rect in HUD geometry');
-assert.ok(Math.abs(hg6.map.dw / hg6.map.dh - mapCrop6.sw / mapCrop6.sh) < 0.05, 'map aspect preserved');
-// bright frame: map area painted edge to edge, turn-card area stays black
+assert.strictEqual(hg6.map.dw, m.HUD_WIN.w, 'default HUD map full window width');
+assert.strictEqual(hg6.map.dx, m.HUD_WIN.x, 'no left offset');
+var src6b = m.hudMapSrcRect(hcfg6, hg6.map);
+assert.ok(Math.abs(hg6.map.dw / hg6.map.dh - src6b.sw / src6b.sh) < 0.02, 'map aspect preserved ' + src6b.sw + 'x' + src6b.sh);
 var seamAtlas = m.toHUDAtlas({ width: W, height: H, bgr: true, data: brightData }, hcfg6, 448, 224, null, {});
-var seamRow = 112 * 448;
-for (var sx6 = 190; sx6 <= 440; sx6 += 10)
-    assert.ok(seamAtlas[seamRow + sx6] > 150, 'map column ' + sx6 + ' painted Y=' + seamAtlas[seamRow + sx6]);
-assert.strictEqual(seamAtlas[seamRow + 40], 0, 'left (factory turn card) area stays black');
-console.log('0.4.8 HUD map-only tests passed');
+var seamRow = 60 * 448; // above BMW corner (mask starts ~y108)
+for (var sx6 = 10; sx6 <= 440; sx6 += 10)
+    assert.ok(seamAtlas[seamRow + sx6] > 150, 'full-width column ' + sx6 + ' painted Y=' + seamAtlas[seamRow + sx6]);
+assert.ok(seamAtlas[200 * 448 + 400] > 150, 'bottom-right painted');
+assert.strictEqual(seamAtlas[200 * 448 + 40], 0, 'bottom-left BMW speed corner masked black');
+assert.strictEqual(seamAtlas[223 * 448 + 100], 0, 'bottom-left masked to edge');
+// smaller size centres, still aspect-true src
+var hcfg6s = m.hudDefaults(); hcfg6s.sizePct = 50;
+var hg6s = m.hudGeometry(hcfg6s);
+assert.strictEqual(hg6s.map.dw, 280); assert.ok(hg6s.map.dx > m.HUD_WIN.x, '50% centred');
+console.log('0.4.9 HUD full-width tests passed');
 
 // 0.4.7: strict HUD auto — saturated red music page vetoed + instant hide
 var redMusic = synthFrame([235, 235, 235], [
