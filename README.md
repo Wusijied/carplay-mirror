@@ -66,7 +66,36 @@ map 位置。页面文案仍写 Waze，是主题侧文案，实际显示的是�
 
 控制（车机上）：向 `/dev/shm/carplay-mirror/ctl.sock` 发 JSON 行：
 `{"cmd":"disable"}` / `{"cmd":"enable"}` / `{"cmd":"target:map"}`（默认，进主题 map 窗）/
-`{"cmd":"target:panel"}`（整屏）/ `{"cmd":"mode:crop"}` / `{"cmd":"mode:contain"}` / `{"cmd":"status"}`。
+`{"cmd":"target:panel"}`（整屏）/ `{"cmd":"mode:crop"}` / `{"cmd":"mode:contain"}` / `{"cmd":"status"}` /
+HUD：`hud:auto`（默认）/ `hud:on` / `hud:off` / `hud:size:80` / `hud:pos:0,-10` /
+`hud:black:48` / `hud:crop:turn:130,24,520,300` / `hud:crop:map:700,0,1120,720`。
+
+## HUD 投屏（0.3.0，只投地图和转向卡）
+默认开启，与仪表 map 镜像同时工作。HUD 不投整个界面：从抓屏画面裁转向卡
+（默认框 x130,y24,520×300，按高德 CarPlay 左侧转向卡布局）+ 地图主体
+（默认框 x700,y0,1120×720）合成一幅画面，发 cluster-render `hud` 目标
+（800×480 槽位 0x323），显示在挡风玻璃可见窗（约 x120–680,y100–380）内：
+转向卡左上、地图右侧，其余全黑（HUD 黑=透明，路面透出）。左下角
+（x120–350,y235–380）保持全黑避让原厂 HUD 车速/限速/Sport 转速带。
+- 视频 448×224@3fps，约 0.43 MB/s；与 map 填满 4.49 MB/s 合计约
+  4.92 MB/s，在约 5.5 MB/s 上限内留余量。budget 事件先降 HUD 阶梯
+  （降帧/降分辨率）再降仪表阶梯。
+- 夜间压黑：亮度 ≤48 的像素压到纯黑（背景消失、只剩道路/路线/文字），
+  `hud:black:N` 调阈值（0 关闭，白天觉得太暗就调小或关）。
+- 非导航自动隐藏：默认 `hud:auto`，用转向卡区域暗像素占比判断是否在
+  导航界面，音乐/应用网格时 HUD 自动隐藏。判断不完美（深色专辑图可能
+  误判），`hud:on` 强制显示、`hud:off` 关闭、`hud:auto` 恢复自动。
+- 裁切可调（分屏/全屏布局不同时）：`hud:crop:turn:x,y,w,h`、
+  `hud:crop:map:x,y,w,h`；大小 `hud:size:30-100`，位置 `hud:pos:dx,dy`。
+- 保护：HUD 连续出错 3 次自动禁用 HUD（不影响仪表镜像），`hud:auto`
+  或 `hud:on` 重试。原厂 HUD 弹窗让路依赖 cluster-render 的 yield 机制，
+  未实车验证。
+- CPU：HUD 合成主机实测约 2 ms/帧，车机 Atom 预计 10–20 ms/帧，
+  与仪表转换叠加仍在 6fps 帧预算内（未实测）。
+
+HUD 测试（停车）：连 CarPlay 开高德导航，看 HUD 转向卡+地图位置、原厂
+车速是否被遮、压黑效果；切音乐界面 HUD 应自动消失；`hud:off`/`hud:auto`
+各试一遍；日志看 budget 是否先降 HUD。
 
 ## 回滚
 Store 里卸载 `carplay-mirror` 即可（systemd unit 随包移除，镜像层消失，
@@ -79,6 +108,9 @@ Store 里卸载 `carplay-mirror` 即可（systemd unit 随包移除，镜像层�
 - cluster-render 版本对 panel 视频层/contend 的支持与实际带宽上限（panel 模式）。
 - 档位窗坐标 x1380–1460/y652 是否与你的仪表变体一致（黑框检查）。
 - 警告灯是否会被镜像层遮挡（KOMBI 原厂警告的绘制层级未知）——**行车前必须确认**。
+- HUD：hud 目标在该 cluster-render 版本可用性、可见窗/原厂车速避让坐标、
+  转向卡裁切框与实际高德布局对齐、非导航隐藏误判率、原厂弹窗让路、
+  HUD 出错自动禁用是否够快（仪表重启迹象）。
 - 长时间运行的 CPU/温度/休眠耗电。
 
 ## 实车测试清单

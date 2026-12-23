@@ -88,3 +88,40 @@ var t1 = Date.now(), N2 = 20;
 for (var k2 = 0; k2 < N2; k2++) fatlas = m.toYUVAtlas(img2, fgeo, 1088, 480, fatlas);
 console.log('fill convert 1088x480 box+sharpen: ' + ((Date.now() - t1) / N2).toFixed(1) + ' ms/frame (host CPU)');
 console.log('clarity tests passed');
+
+// HUD (0.3.0): geometry inside visible window, BMW speed corner kept clear
+var hcfg = m.hudDefaults();
+var hg = m.hudGeometry(hcfg);
+[ hg.turn, hg.map ].forEach(function (r) {
+    assert.ok(r.dx >= m.HUD_WIN.x && r.dy >= m.HUD_WIN.y, 'hud rect in window');
+    assert.ok(r.dx + r.dw <= m.HUD_WIN.x + m.HUD_WIN.w && r.dy + r.dh <= m.HUD_WIN.y + m.HUD_WIN.h, 'hud rect fits window');
+    var coversBmw = r.dx < m.HUD_BMW.x1 && r.dx + r.dw > m.HUD_BMW.x0 && r.dy + r.dh > m.HUD_BMW.y0;
+    assert.ok(!coversBmw, 'hud rect must not cover BMW speed corner');
+});
+// bandwidth: map fill top + HUD top under 5.5 MB/s ceiling with headroom
+assert.ok(Math.abs(m.hudBytes(0) / 1048576 - 0.43) < 0.02, 'hud top ' + m.hudBytes(0));
+assert.ok(m.mapLadderBytes(0, 'crop') + m.hudBytes(0) < 5.2 * 1048576, 'total under ceiling');
+for (var hi = 1; hi < m.HUD_LADDER.length; hi++) assert.ok(m.hudBytes(hi) < m.hudBytes(hi - 1));
+// nav heuristic: dark turn card -> nav; bright screen -> not nav
+var darkData = Buffer.alloc(W * H * 4, 30);
+assert.strictEqual(m.navLikely({ width: W, height: H, bgr: true, data: darkData }, hcfg), true);
+var brightData = Buffer.alloc(W * H * 4, 220);
+assert.strictEqual(m.navLikely({ width: W, height: H, bgr: true, data: brightData }, hcfg), false);
+// crush: dark luma -> 0, chroma neutral; bright untouched
+var ca = Buffer.alloc(8 * 8 * 1.5, 200);
+for (var ci = 0; ci < 64; ci++) ca[ci] = ci < 32 ? 30 : 200;
+m.crushBlack(ca, 8, 8, 48);
+assert.strictEqual(ca[0], 0); assert.strictEqual(ca[63], 200);
+assert.strictEqual(ca[64], 128, 'crushed chroma neutral');
+// composite: black background, crops painted, corners rounded black
+var hudImg = { width: W, height: H, bgr: true, data: brightData };
+var hatlas = m.toHUDAtlas(hudImg, hcfg, 448, 224, null, {});
+assert.strictEqual(hatlas.length, 448 * 224 * 1.5);
+assert.strictEqual(hatlas[0], 0, 'rounded corner black');
+assert.ok(hatlas[112 * 448 + 400] > 150, 'map crop painted bright Y=' + hatlas[112 * 448 + 400]);
+assert.strictEqual(hatlas[223 * 448 + 10], 0, 'bottom-left (BMW speed) stays black');
+// perf: HUD composite
+var t2 = Date.now(), N3 = 20, hscratch = {};
+for (var k3 = 0; k3 < N3; k3++) hatlas = m.toHUDAtlas(hudImg, hcfg, 448, 224, hatlas, hscratch);
+console.log('hud composite 448x224: ' + ((Date.now() - t2) / N3).toFixed(1) + ' ms/frame (host CPU)');
+console.log('hud tests passed');

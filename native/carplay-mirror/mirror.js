@@ -12,6 +12,9 @@
  * channel as Waze-on-cluster; we write its status file, see below) and the
  * theme frame/readouts draw over it. Target 'panel' keeps the old
  * full-cluster mirror (contain/crop) for use without a theme.
+ * HUD (0.3.0): target 'hud' (800x480 slot 0x323) gets only the map + turn
+ * card crops composited on black (HUD black = transparent), never the whole
+ * interface. See hudConfig/navLikely below.
  * Gate: CarPlayManager.onScreenChange (SOME/IP); mirror only while PROJECTED,
  * hide every layer otherwise so the stock cluster returns. No layout/format
  * detection: map, music, phone and the app grid all mirror.
@@ -190,6 +193,141 @@ function sharpenY(atlas, vw, vh, amount) {
     }
 }
 
+
+/* ---- HUD map + turn card (0.3.0) ----
+ * Interface facts (read-only reference, reimplemented here; no GPL code):
+ * cluster-render target 'hud' is slot 0x323 on an 800x480 canvas; the part
+ * seen through the windshield is about x120..680, y100..380, and BMW's own
+ * speed / speed-limit / Sport rev band draws over the bottom-left
+ * (x120..350, y235..380) — keep that corner black. Waze-on-cluster's HUD
+ * map scales to ~57% of HUD width, rounds corners, crushes the night
+ * background to black (HUD black shows as nothing), yields to BMW popups,
+ * and auto-disables after cluster restarts; we mirror those behaviours.
+ * Layout here: one video layer over the visible window; turn-card crop
+ * top-left, map crop right, everything else black so BMW HUD items and the
+ * road show through. Video 448x224@3fps = 0.43 MB/s; with map fill
+ * 4.49 MB/s the total is ~4.92 MB/s, under the ~5.5 ceiling. Budget events
+ * degrade the HUD ladder first, then the cluster ladder. */
+var HUD_W = 800, HUD_H = 480;
+var HUD_WIN = { x: 120, y: 100, w: 560, h: 280 };   // visible through windshield
+var HUD_BMW = { x0: 120, y0: 235, x1: 350, y1: 380 }; // BMW speed/limit/rev: keep black
+var HUD_LADDER = [
+    [448, 224, 3],    // 0.43 MB/s
+    [448, 224, 2],
+    [336, 168, 2],
+    [336, 168, 1]
+];
+function hudBytes(i) { var l = HUD_LADDER[i]; return l[0] * l[1] * 1.5 * l[2]; }
+/* Default crops for Gaode CarPlay (turn card top-left, map body right of it).
+ * Layouts differ per app/split-screen; both rects are runtime-configurable
+ * via the control socket (hud:crop:turn:x,y,w,h / hud:crop:map:x,y,w,h). */
+function hudDefaults() {
+    return {
+        on: true, auto: true, sizePct: 100, dx: 0, dy: 0,
+        black: 48,            // luma at/below this crushes to pure black; 0 = off
+        turn: { sx: 130, sy: 24, sw: 520, sh: 300 },
+        map: { sx: 700, sy: 0, sw: 1120, sh: 720 }
+    };
+}
+/* Display rects inside the HUD window (window coords, before size/pos):
+ * turn card top-left 220x150, map right 330x240; bottom-left stays black
+ * for BMW's speed. Rects are clamped inside the window and out of HUD_BMW. */
+function hudGeometry(cfg) {
+    var k = Math.max(30, Math.min(100, cfg.sizePct)) / 100;
+    function place(r) {
+        var w = Math.round(r.w * k), h = Math.round(r.h * k);
+        var x = HUD_WIN.x + Math.round(r.x * k) + cfg.dx;
+        var y = HUD_WIN.y + Math.round(r.y * k) + cfg.dy;
+        x = Math.max(HUD_WIN.x, Math.min(HUD_WIN.x + HUD_WIN.w - w, x));
+        y = Math.max(HUD_WIN.y, Math.min(HUD_WIN.y + HUD_WIN.h - h, y));
+        return { dx: x, dy: y, dw: w, dh: h };
+    }
+    var turn = place({ x: 0, y: 0, w: 220, h: 150 });
+    var map = place({ x: 230, y: 0, w: 330, h: 240 });
+    [turn, map].forEach(function (r) {
+        // never paint over BMW's speed corner: lift/shrink out of it
+        if (r.dx < HUD_BMW.x1 && r.dx + r.dw > HUD_BMW.x0 && r.dy + r.dh > HUD_BMW.y0) {
+            r.dh = Math.max(40, HUD_BMW.y0 - r.dy);
+        }
+    });
+    return { turn: turn, map: map };
+}
+/* Non-navigation hide heuristic: a nav screen has a large dark turn card at
+ * the crop rect (Gaode/Apple/Google cards are dark green/black) while music
+ * and the app grid are mostly bright or colourful there. Sample the turn
+ * crop on a grid; navLikely when >35% of samples are dark (luma<80).
+ * Imperfect by design (dark album art can fool it): hud:on forces show,
+ * hud:auto re-enables the heuristic, hud:off hides. */
+function navLikely(img, cfg) {
+    var t = cfg.turn, dark = 0, n = 0, data = img.data, W = img.width;
+    for (var gy = 0; gy < 10; gy++) for (var gx = 0; gx < 16; gx++) {
+        var x = Math.min(W - 1, t.sx + Math.floor((gx + 0.5) * t.sw / 16));
+        var y = Math.min(img.height - 1, t.sy + Math.floor((gy + 0.5) * t.sh / 10));
+        var i = (y * W + x) * 4;
+        var lum = 0.299 * data[i + 2] + 0.587 * data[i + 1] + 0.114 * data[i]; // BGRA
+        if (lum < 80) dark++;
+        n++;
+    }
+    return dark / n > 0.35;
+}
+/* Crush dark luma to pure black in a YUV420 atlas (HUD black = transparent).
+ * Chroma of crushed 2x2 blocks goes neutral so no colour halo remains. */
+function crushBlack(atlas, vw, vh, threshold) {
+    if (!threshold) return atlas;
+    var i;
+    for (i = 0; i < vw * vh; i++) if (atlas[i] <= threshold) atlas[i] = 0;
+    var base = vw * vh, half = vw >> 1;
+    for (var y = 0; y < (vh >> 1); y++) for (var x = 0; x < half; x++) {
+        var y00 = (2 * y) * vw + 2 * x;
+        if (atlas[y00] === 0 && atlas[y00 + 1] === 0 && atlas[y00 + vw] === 0 && atlas[y00 + vw + 1] === 0) {
+            atlas[base + y * vw + x] = 128;
+            atlas[base + y * vw + half + x] = 128;
+        }
+    }
+    return atlas;
+}
+/* Composite turn+map crops into one HUD atlas: start from black, paint each
+ * crop into its share of the frame (frame maps 1:1 onto the HUD window),
+ * round the outer corners to black, then crush. Reuses toYUVAtlas per crop
+ * into scratch atlases and blits luma/chroma blocks. */
+function toHUDAtlas(img, cfg, vw, vh, atlas, scratch) {
+    var need = vw * vh + vw * (vh >> 1);
+    if (!atlas || atlas.length !== need) atlas = Buffer.alloc(need);
+    atlas.fill(0, 0, vw * vh);
+    atlas.fill(128, vw * vh);
+    var geo = hudGeometry(cfg);
+    var parts = [
+        { src: cfg.turn, dst: geo.turn },
+        { src: cfg.map, dst: geo.map }
+    ];
+    scratch = scratch || {};
+    parts.forEach(function (part, pi) {
+        var fx = Math.round((part.dst.dx - HUD_WIN.x) * vw / HUD_WIN.w);
+        var fy = Math.round((part.dst.dy - HUD_WIN.y) * vh / HUD_WIN.h);
+        var fw = Math.max(2, Math.round(part.dst.dw * vw / HUD_WIN.w / 2) * 2);
+        var fh = Math.max(2, Math.round(part.dst.dh * vh / HUD_WIN.h / 2) * 2);
+        fx = Math.max(0, Math.min(vw - fw, fx)); fy = Math.max(0, Math.min(vh - fh, fy));
+        var key = 'p' + pi;
+        scratch[key] = toYUVAtlas(img, { sx: part.src.sx, sy: part.src.sy, sw: part.src.sw, sh: part.src.sh }, fw, fh, scratch[key]);
+        var sub = scratch[key];
+        for (var y = 0; y < fh; y++) sub.copy(atlas, (fy + y) * vw + fx, y * fw, y * fw + fw);
+        var sbase = fw * fh, dbase = vw * vh, sh2 = fw >> 1, dh2 = vw >> 1;
+        for (var cy = 0; cy < (fh >> 1); cy++) {
+            var dy2 = (fy >> 1) + cy;
+            sub.copy(atlas, dbase + dy2 * vw + (fx >> 1), sbase + cy * fw, sbase + cy * fw + sh2);
+            sub.copy(atlas, dbase + dy2 * vw + dh2 + (fx >> 1), sbase + cy * fw + sh2, sbase + cy * fw + fw);
+        }
+    });
+    // rounded corners: blacken a small radius at the frame corners
+    var R = Math.round(vw * 0.04);
+    for (var yy = 0; yy < R; yy++) for (var xx = 0; xx < R; xx++) {
+        if ((R - xx) * (R - xx) + (R - yy) * (R - yy) <= R * R) continue;
+        atlas[yy * vw + xx] = 0; atlas[yy * vw + vw - 1 - xx] = 0;
+        atlas[(vh - 1 - yy) * vw + xx] = 0; atlas[(vh - 1 - yy) * vw + vw - 1 - xx] = 0;
+    }
+    return crushBlack(atlas, vw, vh, cfg.black);
+}
+
 /* ---- CarPlay gate (SOME/IP CarPlayManager.onScreenChange) ---- */
 function startGate(log, onChange) {
     var state = { front: false, ok: false };
@@ -250,6 +388,7 @@ function main() {
     var ClusterRender = loadClient(log);
     var cr = new ClusterRender('carplay_mirror', '/dev/shm/cluster-render/render.sock');
     var ladderIdx = 0, layers = [], atlases = [], shown = null;
+    var hudCfg = hudDefaults(), hudIdx = 0, hudLayer = null, hudAtlas = null, hudScratch = {}, hudShown = null, hudErrors = 0, hudDisabled = false, hudTick = 0;
     var hosted = false;
     var gate = startGate(log, function (front) { log('screenOwner -> ' + (front ? 'PROJECTED (mirror)' : 'NATIVE (hide)')); writeStatus(); });
     function writeStatus() {
@@ -279,17 +418,26 @@ function main() {
             atlases.push(null);
         });
         shown = null;
+        if (hudLayer) { try { cr.drop(hudLayer.ref); } catch (e) {} hudLayer = null; }
+        if (hudCfg.on && !hudDisabled) {
+            var hl = HUD_LADDER[hudIdx];
+            hudLayer = { ref: cr.video({ target: 'hud', x: HUD_WIN.x, y: HUD_WIN.y, w: HUD_WIN.w, h: HUD_WIN.h, vw: hl[0], vh: hl[1], fps: hl[2] }), vw: hl[0], vh: hl[1], fps: hl[2] };
+            hudShown = null;
+        }
         log('layers: target=' + target + ' mode=' + mode + ' ladder=' + ladderIdx + ' (' + ladderFor(target, mode)[ladderIdx].join('x@') + 'fps, ~' +
-            (bytesFor(target, ladderIdx, mode) / 1048576).toFixed(2) + ' MB/s)');
+            (bytesFor(target, ladderIdx, mode) / 1048576).toFixed(2) + ' MB/s)' + (hudLayer ? ' hud ' + hudLayer.vw + 'x' + hudLayer.vh + '@' + hudLayer.fps + 'fps ~' + (hudBytes(hudIdx) / 1048576).toFixed(2) + ' MB/s' : ' hud off'));
         writeStatus();
     }
     buildLayers();
     cr.on('budget', function (capKb, maxKb, why) {
         log('budget ' + capKb + '/' + maxKb + ' KB/s' + (why ? ' ' + why : ''));
-        // Step down until the ladder fits the reported cap with 15% headroom.
-        var cap = capKb * 1024 * 0.85, next = ladderIdx;
+        // Degrade HUD first, then the cluster ladder, until total fits cap.
+        var cap = capKb * 1024 * 0.85;
+        while (hudLayer && hudIdx < HUD_LADDER.length - 1 && bytesFor(target, ladderIdx, mode) + hudBytes(hudIdx) > cap) hudIdx++;
+        var next = ladderIdx;
         while (next < ladderFor(target, mode).length - 1 && bytesFor(target, next, mode) > cap) next++;
-        if (next !== ladderIdx) { ladderIdx = next; buildLayers(); }
+        if (next !== ladderIdx) ladderIdx = next;
+        buildLayers();
     });
     cr.on('ready', function () { shown = null; });
     cr.connect();
@@ -310,7 +458,21 @@ function main() {
                 else if (m.cmd === 'disable') { enabled = false; writeStatus(); }
                 else if (m.cmd === 'mode:contain' || m.cmd === 'mode:crop') { mode = m.cmd.slice(5); ladderIdx = 0; buildLayers(); }
                 else if (m.cmd === 'target:map' || m.cmd === 'target:panel') { target = m.cmd.slice(7); ladderIdx = 0; buildLayers(); }
-                sock.write(JSON.stringify({ enabled: enabled, mode: mode, target: target, front: gate.front, hosted: hosted, ladder: ladderIdx }) + '\n');
+                else if (m.cmd.indexOf('hud:') === 0) {
+                    var hp = m.cmd.split(':');
+                    if (hp[1] === 'on') { hudCfg.on = true; hudCfg.auto = false; hudDisabled = false; hudErrors = 0; }
+                    else if (hp[1] === 'off') hudCfg.on = false;
+                    else if (hp[1] === 'auto') { hudCfg.on = true; hudCfg.auto = true; hudDisabled = false; hudErrors = 0; }
+                    else if (hp[1] === 'size') hudCfg.sizePct = Math.max(30, Math.min(100, parseInt(hp[2], 10) || 100));
+                    else if (hp[1] === 'pos') { var pp = (hp[2] || '0,0').split(','); hudCfg.dx = parseInt(pp[0], 10) || 0; hudCfg.dy = parseInt(pp[1], 10) || 0; }
+                    else if (hp[1] === 'black') hudCfg.black = Math.max(0, Math.min(120, parseInt(hp[2], 10) || 0));
+                    else if (hp[1] === 'crop' && (hp[2] === 'turn' || hp[2] === 'map')) {
+                        var cp = (hp[3] || '').split(',').map(function (v) { return parseInt(v, 10) || 0; });
+                        if (cp.length === 4 && cp[2] > 40 && cp[3] > 40) hudCfg[hp[2]] = { sx: cp[0], sy: cp[1], sw: cp[2], sh: cp[3] };
+                    }
+                    buildLayers();
+                }
+                sock.write(JSON.stringify({ enabled: enabled, mode: mode, target: target, front: gate.front, hosted: hosted, ladder: ladderIdx, hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, black: hudCfg.black, ladder: hudIdx } }) + '\n');
             });
         });
     }).listen(CTL_SOCK);
@@ -327,7 +489,7 @@ function main() {
         var fps = ladderFor(target, mode)[ladderIdx][2];
         var t0 = Date.now();
         function next() { setTimeout(tick, Math.max(0, Math.round(1000 / fps) - (Date.now() - t0))); }
-        if (!enabled || !gate.front || busy) { applyVisible(false); setTimeout(tick, 300); return; }
+        if (!enabled || !gate.front || busy) { applyVisible(false); if (hudLayer && hudShown) { hudShown = false; cr.set(hudLayer.ref, { visible: false }); } setTimeout(tick, 300); return; }
         busy = true;
         var env = Object.assign({}, process.env, { WAYLAND_DISPLAY: 'wayland-0', XDG_RUNTIME_DIR: '/run/wayland' });
         execFile('winston-grabber', ['-s', 'center', '-n', '1', tmp], { env: env, timeout: 6000 }, function (err) {
@@ -342,16 +504,33 @@ function main() {
                     cr.frame(l.ref, atlases[idx], frames);
                 });
                 frames++;
+                if (hudLayer) {
+                    var hudWant = hudCfg.on && !hudDisabled && (!hudCfg.auto || navLikely(img, hudCfg));
+                    if (hudShown !== hudWant) { hudShown = hudWant; cr.set(hudLayer.ref, { visible: hudWant }); }
+                    var div = Math.max(1, Math.round(fps / hudLayer.fps));
+                    if (hudWant && (++hudTick % div === 0)) {
+                        try {
+                            hudAtlas = toHUDAtlas(img, hudCfg, hudLayer.vw, hudLayer.vh, hudAtlas, hudScratch);
+                            cr.frame(hudLayer.ref, hudAtlas, frames);
+                            hudErrors = 0;
+                        } catch (he) {
+                            // HUD trouble must never take the cluster mirror down:
+                            // three consecutive HUD errors disable HUD only.
+                            if (++hudErrors >= 3) { hudDisabled = true; log('HUD auto-disabled after errors: ' + he.message + ' (hud:auto to retry)'); buildLayers(); }
+                            else log('hud frame failed: ' + he.message);
+                        }
+                    }
+                }
                 if (frames % (fps * 10) === 0) log('frame ' + frames + ' capture+convert ' + (Date.now() - t0) + ' ms');
             } catch (e) { log('frame failed: ' + e.message); }
             next();
         });
     }
     tick();
-    function end() { try { applyVisible(false); } catch (e) {} cr.close(); setTimeout(function () { process.exit(0); }, 150); }
+    function end() { try { applyVisible(false); if (hudLayer) cr.set(hudLayer.ref, { visible: false }); } catch (e) {} cr.close(); setTimeout(function () { process.exit(0); }, 150); }
     process.on('SIGINT', end);
     process.on('SIGTERM', end);
 }
 
 if (require.main === module) main();
-module.exports = { geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H };
+module.exports = { hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H };
