@@ -35,3 +35,21 @@ var t0 = Date.now(), N = 20;
 for (var k = 0; k < N; k++) atlas = m.toYUVAtlas(img, geo, vs[0], vs[1], atlas);
 console.log('convert ' + vs[0] + 'x' + vs[1] + ': ' + ((Date.now() - t0) / N).toFixed(1) + ' ms/frame (host CPU, car will be slower)');
 console.log('all tests passed');
+
+// map target (default): whole screen contain-fit into 1088x480 slot
+g = m.geometry('contain', 'map');
+assert.strictEqual(g.length, 1);
+assert.strictEqual(g[0].dw, 1088); assert.strictEqual(g[0].dh, 408);
+assert.strictEqual(g[0].dx, 0); assert.strictEqual(g[0].dy, 36);
+assert.strictEqual(g[0].sw, 1920); assert.strictEqual(g[0].sh, 720);
+assert.ok(g[0].dy + g[0].dh <= m.MAP_H, 'inside map slot');
+// map bandwidth top rung ~3.18 MB/s, ladder descending
+assert.ok(Math.abs(m.mapLadderBytes(0) / 1048576 - 3.18) < 0.05, 'map top ' + m.mapLadderBytes(0));
+for (var j = 1; j < m.MAP_LADDER.length; j++) assert.ok(m.mapLadderBytes(j) < m.mapLadderBytes(j - 1));
+var mvs = m.layerVideoSize(g[0], 0, 'map');
+assert.deepStrictEqual(mvs, [1088, 408]);
+// status file format (theme waze.js: state/target/hosted===1)
+assert.deepStrictEqual(m.statusObject(true, 'map', true), { state: 'showing', target: 'map', hosted: 1 });
+assert.deepStrictEqual(m.statusObject(true, 'map', false), { state: 'showing', target: 'map' });
+assert.deepStrictEqual(m.statusObject(false, 'map', false), { state: 'idle', target: 'map' });
+console.log('map-target tests passed');

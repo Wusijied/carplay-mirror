@@ -6,7 +6,12 @@
  *
  * Pipeline (all on the head unit, root, Node 8):
  *   winston-grabber -s center -n 1 <tmp>   -> raw BGRA 1920x720 centre screen
- *   -> downscale + BT.601 YUV420 atlas     -> cluster-render video layers (panel)
+ *   -> downscale + BT.601 YUV420 atlas     -> cluster-render video layer
+ * Default target 'map' (1088x480 slot): the whole screen contain-fit into
+ * the slot, so Cluster Themes host it into their existing map window (same
+ * channel as Waze-on-cluster; we write its status file, see below) and the
+ * theme frame/readouts draw over it. Target 'panel' keeps the old
+ * full-cluster mirror (contain/crop) for use without a theme.
  * Gate: CarPlayManager.onScreenChange (SOME/IP); mirror only while PROJECTED,
  * hide every layer otherwise so the stock cluster returns. No layout/format
  * detection: map, music, phone and the app grid all mirror.
@@ -25,6 +30,8 @@ var execFile = require('child_process').execFile;
 var PANEL_W = 1920, PANEL_H = 720;
 var GEAR = { x0: 1380, x1: 1460, y0: 652 };          // keep uncovered (black-box guard)
 var CTL_SOCK = '/dev/shm/carplay-mirror/ctl.sock';
+var MAP_W = 1088, MAP_H = 480;                       // cluster-render map slot
+var STATUS_PATH = '/run/waze-on-cluster/status.json'; // theme waze.js reads this
 
 /* Quality ladder: [videoW, videoH, fps]. Atlas bytes/frame = w*h*1.5.
  * Budget: stay under ~4.6 MB/s of the ~5.5 MB/s cluster-render ceiling. */
@@ -36,10 +43,36 @@ var LADDER = [
     [768, 288, 3]
 ];
 function ladderBytes(i) { var l = LADDER[i]; return l[0] * l[1] * 1.5 * l[2]; }
+/* Map-target ladder: whole 1920x720 contain-fit into the 1088x480 slot is
+ * 1088x408 centred; atlas at slot size, ~3.18 MB/s at the top rung. */
+var MAP_LADDER = [
+    [1088, 408, 5],    // 0.64 MB/frame -> 3.18 MB/s
+    [960, 360, 5],
+    [832, 312, 5],
+    [832, 312, 3],
+    [640, 240, 3]
+];
+function mapLadderBytes(i) { var l = MAP_LADDER[i]; return l[0] * l[1] * 1.5 * l[2]; }
+function ladderFor(target) { return target === 'map' ? MAP_LADDER : LADDER; }
+function bytesFor(target, i) { return target === 'map' ? mapLadderBytes(i) : ladderBytes(i); }
+
+/* waze-on-cluster-compatible status (theme shared/waze.js): rewritten ~1/s,
+ * stale >10 s means not running. hosted:1 only while cluster-render hosts
+ * our map layer into the theme window; the theme opens its hole on
+ * state 'showing' + hosted. */
+function statusObject(showing, target, hosted) {
+    var o = { state: showing ? 'showing' : 'idle', target: target };
+    if (hosted) o.hosted = 1;
+    return o;
+}
 
 /* Display geometry per fit mode. Returns list of {dx,dy,dw,dh, sx,sy,sw,sh}
  * display rect on the 1920x720 panel + source rect in the 1920x720 capture. */
-function geometry(mode) {
+function geometry(mode, target) {
+    if (target === 'map') {
+        var dh = Math.round(MAP_W * 720 / 1920); // 408
+        return [{ dx: 0, dy: Math.round((MAP_H - dh) / 2), dw: MAP_W, dh: dh, sx: 0, sy: 0, sw: PANEL_W, sh: PANEL_H }];
+    }
     if (mode === 'crop') {
         // Fill the panel; source is the whole capture (same 1920x720), but the
         // bottom strip is split around the gear window.
@@ -57,7 +90,8 @@ function geometry(mode) {
 
 /* Per-layer video size: scale the ladder frame by the layer's share of the
  * panel width, even dimensions, min 64x32. */
-function layerVideoSize(geo, ladderIdx) {
+function layerVideoSize(geo, ladderIdx, target) {
+    if (target === 'map') { var ml = MAP_LADDER[ladderIdx]; return [ml[0], ml[1]]; }
     var base = LADDER[ladderIdx];
     var vw = Math.max(64, Math.round(base[0] * geo.dw / PANEL_W / 2) * 2);
     var vh = Math.max(32, Math.round(base[1] * geo.dh / PANEL_H / 2) * 2);
@@ -148,9 +182,10 @@ function loadClient(log) {
 
 function main() {
     var args = process.argv.slice(2);
-    var mode = 'contain', enabled = true;
+    var mode = 'contain', target = 'map', enabled = true;
     for (var i = 0; i < args.length; i++) {
         if (args[i] === '--mode') mode = args[++i];
+        else if (args[i] === '--target') target = args[++i] === 'panel' ? 'panel' : 'map';
         else if (args[i] === '--disabled') enabled = false;
     }
     function log(s) { console.log(new Date().toISOString() + ' ' + s); }
@@ -161,34 +196,51 @@ function main() {
     var ClusterRender = loadClient(log);
     var cr = new ClusterRender('carplay_mirror', '/dev/shm/cluster-render/render.sock');
     var ladderIdx = 0, layers = [], atlases = [], shown = null;
-    var gate = startGate(log, function (front) { log('screenOwner -> ' + (front ? 'PROJECTED (mirror)' : 'NATIVE (hide)')); });
+    var hosted = false;
+    var gate = startGate(log, function (front) { log('screenOwner -> ' + (front ? 'PROJECTED (mirror)' : 'NATIVE (hide)')); writeStatus(); });
+    function writeStatus() {
+        try {
+            fs.mkdirSync(path.dirname(STATUS_PATH));
+        } catch (e) {}
+        var showing = enabled && gate.front && target === 'map';
+        try { fs.writeFileSync(STATUS_PATH, JSON.stringify(statusObject(showing, target, hosted && showing))); } catch (e) {}
+    }
+    setInterval(writeStatus, 1000);
+    cr.on('host', function (t, ev) {
+        if (t !== 'map') return;
+        var now = !!(ev && ev.into);
+        if (now !== hosted) { hosted = now; log('map ' + (hosted ? 'hosted into theme window' : 'back in its own slot')); writeStatus(); }
+    });
 
     function buildLayers() {
         layers.forEach(function (l) { try { cr.drop(l.ref); } catch (e) {} });
         layers = []; atlases = [];
-        var geos = geometry(mode);
+        var geos = geometry(mode, target);
         geos.forEach(function (geo) {
-            var vs = layerVideoSize(geo, ladderIdx);
-            var ref = cr.video({ target: 'panel', x: geo.dx, y: geo.dy, w: geo.dw, h: geo.dh, vw: vs[0], vh: vs[1], fps: LADDER[ladderIdx][2], contend: true });
+            var vs = layerVideoSize(geo, ladderIdx, target);
+            var opts = { target: target, x: geo.dx, y: geo.dy, w: geo.dw, h: geo.dh, vw: vs[0], vh: vs[1], fps: ladderFor(target)[ladderIdx][2] };
+            if (target === 'panel') opts.contend = true;   // map slot: no contend, theme hosts it
+            var ref = cr.video(opts);
             layers.push({ ref: ref, geo: geo, vw: vs[0], vh: vs[1] });
             atlases.push(null);
         });
         shown = null;
-        log('layers: mode=' + mode + ' ladder=' + ladderIdx + ' (' + LADDER[ladderIdx].join('x@') + 'fps, ~' +
-            (ladderBytes(ladderIdx) / 1048576).toFixed(2) + ' MB/s)');
+        log('layers: target=' + target + ' mode=' + mode + ' ladder=' + ladderIdx + ' (' + ladderFor(target)[ladderIdx].join('x@') + 'fps, ~' +
+            (bytesFor(target, ladderIdx) / 1048576).toFixed(2) + ' MB/s)');
+        writeStatus();
     }
     buildLayers();
     cr.on('budget', function (capKb, maxKb, why) {
         log('budget ' + capKb + '/' + maxKb + ' KB/s' + (why ? ' ' + why : ''));
         // Step down until the ladder fits the reported cap with 15% headroom.
         var cap = capKb * 1024 * 0.85, next = ladderIdx;
-        while (next < LADDER.length - 1 && ladderBytes(next) > cap) next++;
+        while (next < ladderFor(target).length - 1 && bytesFor(target, next) > cap) next++;
         if (next !== ladderIdx) { ladderIdx = next; buildLayers(); }
     });
     cr.on('ready', function () { shown = null; });
     cr.connect();
 
-    /* control socket: {"cmd":"enable"|"disable"|"mode:contain"|"mode:crop"|"status"} */
+    /* control socket: {"cmd":"enable"|"disable"|"mode:contain"|"mode:crop"|"target:map"|"target:panel"|"status"} */
     try { fs.mkdirSync(path.dirname(CTL_SOCK)); } catch (e) {}
     try { fs.unlinkSync(CTL_SOCK); } catch (e) {}
     var net = require('net');
@@ -200,10 +252,11 @@ function main() {
             var lines = buf.split('\n'); buf = lines.pop();
             lines.forEach(function (line) {
                 var m; try { m = JSON.parse(line); } catch (e) { return; }
-                if (m.cmd === 'enable') enabled = true;
-                else if (m.cmd === 'disable') enabled = false;
+                if (m.cmd === 'enable') { enabled = true; writeStatus(); }
+                else if (m.cmd === 'disable') { enabled = false; writeStatus(); }
                 else if (m.cmd === 'mode:contain' || m.cmd === 'mode:crop') { mode = m.cmd.slice(5); buildLayers(); }
-                sock.write(JSON.stringify({ enabled: enabled, mode: mode, front: gate.front, ladder: ladderIdx }) + '\n');
+                else if (m.cmd === 'target:map' || m.cmd === 'target:panel') { target = m.cmd.slice(7); ladderIdx = 0; buildLayers(); }
+                sock.write(JSON.stringify({ enabled: enabled, mode: mode, target: target, front: gate.front, hosted: hosted, ladder: ladderIdx }) + '\n');
             });
         });
     }).listen(CTL_SOCK);
@@ -217,7 +270,7 @@ function main() {
     }
 
     function tick() {
-        var fps = LADDER[ladderIdx][2];
+        var fps = ladderFor(target)[ladderIdx][2];
         var t0 = Date.now();
         function next() { setTimeout(tick, Math.max(0, Math.round(1000 / fps) - (Date.now() - t0))); }
         if (!enabled || !gate.front || busy) { applyVisible(false); setTimeout(tick, 300); return; }
@@ -247,4 +300,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, GEAR: GEAR };
+module.exports = { geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H };

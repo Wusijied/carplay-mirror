@@ -3,7 +3,7 @@
     "node",
     "check-conflict.js"
   ],
-  "description": "Mirrors the entire CarPlay screen to the instrument cluster; stock bottom strip keeps speed/gear. Prototype, not car-verified.",
+  "description": "Mirrors the entire CarPlay screen into the cluster map slot (themes host it into their map window); target:panel for full-cluster. Prototype, not car-verified.",
   "enable": [
     {
       "target": "multi-user.target",
@@ -43,5 +43,5 @@
       "name": "carplay-mirror.service"
     }
   ],
-  "version": "0.1.0"
+  "version": "0.2.0"
 }
