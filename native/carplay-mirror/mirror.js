@@ -340,6 +340,17 @@ function hudCropRect(cfg, part) {
  * crop on a grid; navLikely when >35% of samples are dark (luma<80).
  * Imperfect by design (dark album art can fool it): hud:on forces show,
  * hud:auto re-enables the heuristic, hud:off hides. */
+/* HUD auto show/hide hysteresis: navLikely alone flickers at the dark-ratio
+ * boundary. Require 3 consecutive agreeing captures to switch, and hold a
+ * shown HUD at least 4 s. Pure state machine for tests. */
+function navGate(state, likely, now) {
+    state = state || { shown: false, streak: 0, since: 0 };
+    if (likely === state.shown) { state.streak = 0; return state; }
+    if (++state.streak < 3) return state;
+    if (state.shown && now - state.since < 4000) return state;
+    state.shown = likely; state.streak = 0; state.since = now;
+    return state;
+}
 function navLikely(img, cfg) {
     var t = hudCropRect(cfg, 'turn'), dark = 0, n = 0, data = img.data, W = img.width;
     for (var gy = 0; gy < 10; gy++) for (var gx = 0; gx < 16; gx++) {
@@ -500,7 +511,7 @@ function main() {
     hudCfg.on = cfg.hud !== 'off'; hudCfg.auto = cfg.hud === 'auto';
     hudCfg.sizePct = cfg.hudSize; hudCfg.dx = cfg.hudX; hudCfg.dy = cfg.hudY;
     hudCfg.sidebarCrop = sidebar.crop; hudCfg.sidebarWidth = sidebar.width;
-    var hudIdx = 0, hudLayer = null, hudAtlas = null, hudScratch = {}, hudShown = null, hudErrors = 0, hudDisabled = false, hudTick = 0;
+    var hudIdx = 0, hudLayer = null, hudAtlas = null, hudScratch = {}, hudShown = null, hudErrors = 0, hudDisabled = false, hudTick = 0, hudNav = null;
     var hosted = false;
     var gate = startGate(log, function (front) { log('screenOwner -> ' + (front ? 'PROJECTED (mirror)' : 'NATIVE (hide)')); writeStatus(); });
     function writeStatus() {
@@ -524,6 +535,7 @@ mkdirp(path.dirname(STATUS_PATH));
             var vs = layerVideoSize(geo, ladderIdx, target, mode);
             var opts = { target: target, x: geo.dx, y: geo.dy, w: geo.dw, h: geo.dh, vw: vs[0], vh: vs[1], fps: ladderFor(target, mode)[ladderIdx][2] };
             if (target === 'panel') opts.contend = true;   // map slot: no contend, theme hosts it
+            else opts.hosted = true;  // producer layer a host of 'map' may place (theme window); without it the host never lands
             var ref = cr.video(opts);
             layers.push({ ref: ref, geo: geo, vw: vs[0], vh: vs[1] });
             atlases.push(null);
@@ -544,10 +556,10 @@ mkdirp(path.dirname(STATUS_PATH));
         // Degrade HUD first, then the cluster ladder, until total fits cap.
         var cap = capKb * 1024 * 0.85;
         while (hudLayer && hudIdx < HUD_LADDER.length - 1 && bytesFor(target, ladderIdx, mode) + hudBytes(hudIdx) > cap) hudIdx++;
-        var next = ladderIdx;
+        var next = ladderIdx, hudBefore = hudIdx, ladderBefore = ladderIdx;
         while (next < ladderFor(target, mode).length - 1 && bytesFor(target, next, mode) > cap) next++;
         if (next !== ladderIdx) ladderIdx = next;
-        buildLayers();
+        if (ladderIdx !== ladderBefore || hudIdx !== hudBefore) buildLayers();
     }
     connectRender();
     try { buildLayers(); } catch (e) { toolError = toolError || ('layers: ' + e.message); log('buildLayers failed: ' + e.message); }
@@ -565,7 +577,9 @@ mkdirp(path.dirname(STATUS_PATH));
             hudSize: hudCfg.sizePct, hudX: hudCfg.dx, hudY: hudCfg.dy };
     }
     function applyConfig(c) {
-        cfg = cleanConfig(c);
+        var next = cleanConfig(c);
+        if (JSON.stringify(next) === JSON.stringify(cleanConfig(currentConfig()))) return; // app pushes every 3s: unchanged config must not rebuild layers (HUD flicker, hosting reset)
+        cfg = next;
         enabled = cfg.enabled; target = cfg.target; mode = cfg.mode; ladderIdx = 0;
         sidebar = { crop: cfg.sidebar !== 'keep', width: cfg.sidebarWidth };
         hudCfg.on = cfg.hud !== 'off'; hudCfg.auto = cfg.hud === 'auto';
@@ -615,7 +629,7 @@ mkdirp(path.dirname(STATUS_PATH));
                     buildLayers();
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
-                sock.write(JSON.stringify({ version: '0.4.1', error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx } }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.2', error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx } }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {
@@ -651,7 +665,8 @@ mkdirp(path.dirname(STATUS_PATH));
                 });
                 frames++;
                 if (hudLayer) {
-                    var hudWant = hudCfg.on && !hudDisabled && (!hudCfg.auto || navLikely(img, hudCfg));
+                    hudNav = navGate(hudNav, hudCfg.auto ? navLikely(img, hudCfg) : true, Date.now());
+                    var hudWant = hudCfg.on && !hudDisabled && hudNav.shown;
                     if (hudShown !== hudWant) { hudShown = hudWant; cr.set(hudLayer.ref, { visible: hudWant }); }
                     var div = Math.max(1, Math.round(fps / hudLayer.fps));
                     if (hudWant && (++hudTick % div === 0)) {
@@ -679,4 +694,4 @@ mkdirp(path.dirname(STATUS_PATH));
 }
 
 if (require.main === module) main();
-module.exports = { configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H };
+module.exports = { configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H };

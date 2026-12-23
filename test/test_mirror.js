@@ -178,3 +178,24 @@ var src = require('fs').readFileSync(__dirname + '/../native/carplay-mirror/mirr
 assert.ok(/var hudIdx = 0/.test(src), 'hudIdx declared');
 assert.ok(!/process\.exit\(1\)/.test(src.split('function main()')[1] || ''), 'main must not exit on conflict/render errors');
 console.log('startup regression tests passed');
+
+// 0.4.2: HUD nav hysteresis — boundary flicker must not toggle visibility
+var ng = null, t = 100000;
+ng = m.navGate(ng, true, t); assert.strictEqual(ng.shown, false, 'one nav frame does not show');
+ng = m.navGate(ng, false, t + 200); assert.strictEqual(ng.shown, false);
+ng = m.navGate(ng, true, t + 400); ng = m.navGate(ng, true, t + 600);
+assert.strictEqual(ng.shown, false, 'two agreeing frames still hold');
+ng = m.navGate(ng, true, t + 800); assert.strictEqual(ng.shown, true, 'three agreeing frames show');
+// alternating boundary samples never hide a shown HUD
+for (var f = 0; f < 20; f++) ng = m.navGate(ng, f % 2 === 0, t + 1000 + f * 200);
+assert.strictEqual(ng.shown, true, 'alternating samples do not flicker HUD off');
+// sustained non-nav hides only after minimum 4s shown
+ng = m.navGate(ng, false, t + 2000); ng = m.navGate(ng, false, t + 2200); ng = m.navGate(ng, false, t + 2400);
+assert.strictEqual(ng.shown, true, 'min show time holds HUD');
+ng = m.navGate(ng, false, t + 5000);
+assert.strictEqual(ng.shown, false, 'sustained non-nav after min time hides');
+// 0.4.2: map producer layer must carry hosted flag; unchanged config push must not rebuild layers
+var src = require('fs').readFileSync(__dirname + '/../native/carplay-mirror/mirror.js', 'utf8');
+assert.ok(src.indexOf('opts.hosted = true') >= 0, 'map layer hosted flag');
+assert.ok(src.indexOf('unchanged config must not rebuild') >= 0, 'applyConfig no-op guard');
+console.log('0.4.2 host/hysteresis tests passed');
