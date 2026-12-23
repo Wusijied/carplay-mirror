@@ -147,6 +147,15 @@ function Page(ctx, sync) {
         if (d.refused) t += ' · 拒绝 ' + d.refused;
         return t;
     }
+    function diagText2() {
+        var st = sync.status;
+        if (!st || !st.diag) return '';
+        var d = st.diag, now = Date.now();
+        function ago(t) { return t ? Math.max(0, Math.round((now - t) / 1000)) + 's' : '无'; }
+        return '状态 ' + ago(d.statusAt) + ' · 帧 ' + ago(d.lastFrameAt) + ' · 拒绝 ' + (d.refusedCount || 0) +
+            ' · 主题 want ' + (d.want ? '是' : '否') + ' · 前台 ' + (st.gateFront ? 'gate' : (d.fallbackFront ? '补' : '否')) +
+            ' · gate ' + (d.gateEvents || 0);
+    }
     function diagHint() {
         var st = sync.status;
         if (!st || !st.diag) return '';
@@ -161,10 +170,11 @@ function Page(ctx, sync) {
         drawText(cv, 'CarPlay 镜像', 48, 58, 34, C.text, { font: 'bold' });
         var st = statusText();
         drawText(cv, st.t, 48, 92, 19, st.c);
-        drawText(cv, diagText(), 48, 116, 16, C.dim);
+        drawText(cv, diagText(), 48, 114, 16, C.dim);
+        drawText(cv, diagText2(), 48, 136, 16, C.dim);
         var hint = diagHint();
         if (hint) drawText(cv, hint, 900, 116, 16, C.amber);
-        var y = 128, rh = 37;
+        var y = 148, rh = 35;
         ROWS.forEach(function (row, i) {
             var ry = y + i * rh;
             cv.roundRect(40, ry, W - 80, rh - 6, 10, C.card);

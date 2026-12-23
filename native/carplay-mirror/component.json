@@ -1,47 +1,47 @@
 {
-  "activate": [
-    "node",
-    "check-conflict.js"
-  ],
-  "description": "Mirrors the entire CarPlay screen into the cluster map slot (themes host it into their map window) plus HUD map/turn card; settings via the CarPlay Mirror app. Prototype, not car-verified.",
-  "enable": [
-    {
-      "target": "multi-user.target",
-      "unit": "carplay-mirror.service"
-    }
-  ],
-  "files": [
-    {
-      "mode": "0755",
-      "path": "mirror.js"
-    },
-    {
-      "mode": "0755",
-      "path": "check-conflict.js"
-    }
-  ],
-  "id": "carplay-mirror",
-  "kind": "tool",
-  "mguHmi": [
-    "ID7"
-  ],
-  "recmgr": [
-    "carplay-mirror"
-  ],
-  "requires": {
-    "cluster-render": "0.2.0",
-    "mgu-deploy": "0.6.3"
+ "activate": [
+  "node",
+  "check-conflict.js"
+ ],
+ "description": "Mirrors the entire CarPlay screen into the cluster map slot (themes host it into their map window) plus HUD map/turn card; settings via the CarPlay Mirror app. Prototype, not car-verified.",
+ "enable": [
+  {
+   "target": "multi-user.target",
+   "unit": "carplay-mirror.service"
+  }
+ ],
+ "files": [
+  {
+   "mode": "0755",
+   "path": "mirror.js"
   },
-  "restart": [
-    "carplay-mirror.service"
-  ],
-  "title": "CarPlay whole interface -> cluster (prototype)",
-  "uninstallable": true,
-  "units": [
-    {
-      "from": "carplay-mirror.service",
-      "name": "carplay-mirror.service"
-    }
-  ],
-  "version": "0.4.3"
+  {
+   "mode": "0755",
+   "path": "check-conflict.js"
+  }
+ ],
+ "id": "carplay-mirror",
+ "kind": "tool",
+ "mguHmi": [
+  "ID7"
+ ],
+ "recmgr": [
+  "carplay-mirror"
+ ],
+ "requires": {
+  "cluster-render": "0.2.0",
+  "mgu-deploy": "0.6.3"
+ },
+ "restart": [
+  "carplay-mirror.service"
+ ],
+ "title": "CarPlay whole interface -> cluster (prototype)",
+ "uninstallable": true,
+ "units": [
+  {
+   "from": "carplay-mirror.service",
+   "name": "carplay-mirror.service"
+  }
+ ],
+ "version": "0.4.4"
 }

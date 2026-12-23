@@ -1,35 +1,35 @@
 {
-  "schema": 1,
-  "components": [
-    {
-      "id": "carplay-mirror",
-      "kind": "tool",
-      "mguHmi": [
-        "ID7"
-      ],
-      "path": "native/carplay-mirror",
-      "requires": {
-        "cluster-render": "0.2.0",
-        "mgu-deploy": "0.6.3"
-      },
-      "title": "CarPlay whole interface -> cluster (prototype)",
-      "uninstallable": true,
-      "version": "0.4.3"
-    }
-  ],
-  "apps": {
-    "path": "apps/*",
-    "manifest": "app.json",
-    "mguHmi": [
-      "ID7"
-    ],
-    "build": {
-      "python": "kit/tools/build.py",
-      "args": [
-        "{id}"
-      ],
-      "sdk": "oap-sdk",
-      "output": "dist/{id}@{version}.tgz"
-    }
+ "schema": 1,
+ "components": [
+  {
+   "id": "carplay-mirror",
+   "kind": "tool",
+   "mguHmi": [
+    "ID7"
+   ],
+   "path": "native/carplay-mirror",
+   "requires": {
+    "cluster-render": "0.2.0",
+    "mgu-deploy": "0.6.3"
+   },
+   "title": "CarPlay whole interface -> cluster (prototype)",
+   "uninstallable": true,
+   "version": "0.4.4"
   }
+ ],
+ "apps": {
+  "path": "apps/*",
+  "manifest": "app.json",
+  "mguHmi": [
+   "ID7"
+  ],
+  "build": {
+   "python": "kit/tools/build.py",
+   "args": [
+    "{id}"
+   ],
+   "sdk": "oap-sdk",
+   "output": "dist/{id}@{version}.tgz"
+  }
+ }
 }

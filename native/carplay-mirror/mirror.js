@@ -457,9 +457,39 @@ function toHUDAtlas(img, cfg, vw, vh, atlas, scratch) {
     return applyBrightness(atlas, vw, vh, cfg.brightness); // after crush: 0->0, HUD black stays pure
 }
 
+/* Gate payload shapes seen/expected: 'PROJECTED'|'NATIVE', 0|1,
+ * {screenOwner:...}, {value:...}, {owner:...}. null = unparsed (logged,
+ * state unchanged) instead of silently reading as NATIVE. */
+function gateFront(v) {
+    var o = v;
+    if (o && typeof o === 'object') o = o.screenOwner !== undefined ? o.screenOwner : (o.value !== undefined ? o.value : o.owner);
+    if (o === 0 || o === '0' || o === 'PROJECTED') return true;
+    if (o === 1 || o === '1' || o === 'NATIVE') return false;
+    if (typeof o === 'string' && /PROJECTED/.test(o)) return true;
+    if (typeof o === 'string' && /NATIVE/.test(o)) return false;
+    return null;
+}
+/* Foreground fallback (0.4.4): if the SOME/IP gate sticks at NATIVE (event
+ * missed/unparsed after returning from the settings app), the capture itself
+ * tells: CarPlay's dock column (x<140) is near-black with a few saturated
+ * app-icon blobs; BMW native screens are dark too but their left rail is
+ * mostly monochrome. Require dark>55% AND saturated>1.5% of dock samples.
+ * Only used while gate says NATIVE; a real gate event overrides at once. */
+function dockLikely(img) {
+    var data = img.data, W = img.width, dark = 0, sat = 0, n = 0;
+    for (var y = 30; y < 700; y += 14) for (var x = 12; x < 132; x += 12) {
+        var i = (y * W + x) * 4, b = data[i], g = data[i + 1], r = data[i + 2];
+        var lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        if (lum < 70) dark++;
+        if (Math.max(r, g, b) - Math.min(r, g, b) > 90 && lum > 50) sat++;
+        n++;
+    }
+    return dark / n > 0.55 && sat / n > 0.015;
+}
+
 /* ---- CarPlay gate (SOME/IP CarPlayManager.onScreenChange) ---- */
 function startGate(log, onChange) {
-    var state = { front: false, ok: false };
+    var state = { front: false, ok: false, events: 0, lastAt: 0, raw: null };
     var someip;
     try { someip = require('/usr/lib/someip.node'); } catch (e) {
         log('gate unavailable (no someip.node): ' + e.message + ' — mirror stays hidden');
@@ -477,8 +507,10 @@ function startGate(log, onChange) {
             state.ok = true;
             log('gate ON: CarPlayManager.onScreenChange');
             p.subscribe({ name: 'onScreenChange', onReceive: function (v) {
-                var o = (v && typeof v === 'object') ? v.screenOwner : v;
-                var front = (o === 'PROJECTED' || o === 0);
+                state.events++; state.lastAt = Date.now();
+                try { state.raw = JSON.stringify(v).slice(0, 80); } catch (e) { state.raw = String(v); }
+                var front = gateFront(v);
+                if (front === null) { log('gate event unparsed: ' + state.raw); return; }
                 if (front !== state.front) { state.front = front; onChange(front); }
             }});
         });
@@ -532,7 +564,17 @@ function main() {
             cr = new ClusterRender('carplay_mirror', '/dev/shm/cluster-render/render.sock');
             cr.on('host', onHost); cr.on('budget', onBudget);
             cr.on('layer', function (ref, state, reason) { diag.layerStates[ref] = state + (reason ? ': ' + reason : ''); if (state === 'error' || state === 'waiting') log('layer ' + ref + ' ' + state + (reason ? ': ' + reason : '')); });
-            cr.on('refused', function (op, ref, reason) { diag.refused = op + ': ' + reason; log('refused ' + op + ' ' + ref + ': ' + reason); });
+            cr.on('refused', function (op, ref, reason) {
+                diag.refused = op + ': ' + reason; diag.refusedCount++;
+                log('refused ' + op + ' ' + ref + ': ' + reason);
+                // 'no such layer': our ref is dead (dropped by host/cluster restart).
+                // Rebuild once with backoff so a fresh producer layer re-offers;
+                // drop refusals during our own rebuild are expected, ignore those.
+                if (/no such layer/.test(reason || '') && op !== 'drop') {
+                    var now = Date.now();
+                    if (now - lastRefusedRebuild > 15000) { lastRefusedRebuild = now; setTimeout(function () { log('refused rebuild: recreating layers'); try { buildLayers(); } catch (e) { log('refused rebuild failed: ' + e.message); } }, 2000); }
+                }
+            });
             cr.on('ready', function () { shown = null; log('cluster-render hello: backend=' + cr.backend + ' host_layers=' + (cr.hostLayers ? '1' : '0') + (cr.hostLayers ? '' : ' (OLD: theme cannot host map; update cluster-render)')); });
             cr.connect();
             log('cluster-render connected');
@@ -550,14 +592,16 @@ function main() {
     hudCfg.sizePct = cfg.hudSize; hudCfg.dx = cfg.hudX; hudCfg.dy = cfg.hudY;
     hudCfg.sidebarCrop = sidebar.crop; hudCfg.sidebarWidth = sidebar.width; hudCfg.brightness = cfg.hudBrightness;
     var brightness = cfg.brightness, hudBrightness = cfg.hudBrightness;
-    var diag = { mapFrames: 0, hudFrames: 0, layerStates: {}, refused: null, hostEvent: null, rebuilds: 0 };
+    var diag = { mapFrames: 0, hudFrames: 0, layerStates: {}, refused: null, refusedCount: 0, hostEvent: null, rebuilds: 0, statusAt: 0, lastFrameAt: 0 };
     var hudIdx = 0, hudLayer = null, hudAtlas = null, hudScratch = {}, hudShown = null, hudErrors = 0, hudDisabled = false, hudTick = 0, hudNav = null;
-    var hosted = false, hostedSince = 0, lastHostRetry = 0;
-    var gate = startGate(log, function (front) { log('screenOwner -> ' + (front ? 'PROJECTED (mirror)' : 'NATIVE (hide)')); writeStatus(); });
+    var hosted = false, hostedSince = 0, lastHostRetry = 0, lastRefusedRebuild = 0;
+    var fallbackFront = false, dockStreak = 0, dockMiss = 0;
+    function effFront() { return gate.front || fallbackFront; }
+    var gate = startGate(log, function (front) { log('screenOwner -> ' + (front ? 'PROJECTED (mirror)' : 'NATIVE (hide)')); if (!front) { hosted = false; } fallbackFront = false; dockStreak = 0; dockMiss = 0; writeStatus(); });
     function writeStatus() {
 mkdirp(path.dirname(STATUS_PATH));
-        var showing = enabled && gate.front && target === 'map';
-        try { fs.writeFileSync(STATUS_PATH, JSON.stringify(statusObject(showing, target, hosted && showing))); } catch (e) {}
+        var showing = enabled && effFront() && target === 'map'; // showing never waits for hosted: theme opens hole on showing+hosted, hosted lands via host event; gating showing on hosted would deadlock
+        try { fs.writeFileSync(STATUS_PATH, JSON.stringify(statusObject(showing, target, hosted && showing))); diag.statusAt = Date.now(); } catch (e) {}
     }
     setInterval(writeStatus, 1000);
     /* Host fallback (0.4.3): showing into the map slot but no host landed for
@@ -567,7 +611,7 @@ mkdirp(path.dirname(STATUS_PATH));
      * app is not running at all, no host exists: the slot still shows in the
      * stock central Map view (layer sits at MAP_SLOT origin). */
     setInterval(function () {
-        if (!cr || !enabled || !gate.front || target !== 'map' || hosted) return;
+        if (!cr || !enabled || !effFront() || target !== 'map' || hosted) return;
         var now = Date.now();
         if (now - lastHostRetry < 30000) return;
         if (!hostedSince) { hostedSince = now; return; }
@@ -585,8 +629,9 @@ mkdirp(path.dirname(STATUS_PATH));
 
     function buildLayers() {
         if (!cr) { layers = []; atlases = []; hudLayer = null; writeStatus(); return; }
-        layers.forEach(function (l) { try { cr.drop(l.ref); } catch (e) {} });
-        layers = []; atlases = [];
+        layers.forEach(function (l) { if (!/error|dead|gone/.test(diag.layerStates[l.ref] || '')) { try { cr.drop(l.ref); } catch (e) {} } });
+        layers = []; atlases = []; diag.layerStates = {};
+        hosted = false; hostedSince = 0; // stale hosted from a dropped layer must not claim the new layer is in the theme window
         var geos = geometry(mode, target, sidebar);
         geos.forEach(function (geo) {
             var vs = layerVideoSize(geo, ladderIdx, target, mode);
@@ -599,7 +644,7 @@ mkdirp(path.dirname(STATUS_PATH));
             atlases.push(null);
         });
         shown = null;
-        if (hudLayer) { try { cr.drop(hudLayer.ref); } catch (e) {} hudLayer = null; }
+        if (hudLayer) { if (!/error|dead|gone/.test(diag.layerStates[hudLayer.ref] || '')) { try { cr.drop(hudLayer.ref); } catch (e) {} } hudLayer = null; }
         if (hudCfg.on && !hudDisabled) {
             var hl = HUD_LADDER[hudIdx];
             hudLayer = { ref: cr.video({ target: 'hud', x: HUD_WIN.x, y: HUD_WIN.y, w: HUD_WIN.w, h: HUD_WIN.h, vw: hl[0], vh: hl[1], fps: hl[2] }), vw: hl[0], vh: hl[1], fps: hl[2] };
@@ -696,7 +741,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.3', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, hostEvent: diag.hostEvent, statusFile: statusSummary }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.4', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {
@@ -716,7 +761,26 @@ mkdirp(path.dirname(STATUS_PATH));
         var fps = ladderFor(target, mode)[ladderIdx][2];
         var t0 = Date.now();
         function next() { setTimeout(tick, Math.max(0, Math.round(1000 / fps) - (Date.now() - t0))); }
-        if (!cr || !enabled || !gate.front || busy) { applyVisible(false); if (hudLayer && hudShown) { hudShown = false; cr.set(hudLayer.ref, { visible: false }); } setTimeout(tick, 300); return; }
+        if (!cr || !enabled || busy) { applyVisible(false); if (hudLayer && hudShown) { hudShown = false; cr.set(hudLayer.ref, { visible: false }); } setTimeout(tick, 300); return; }
+        if (!effFront()) {
+            applyVisible(false); if (hudLayer && hudShown) { hudShown = false; cr.set(hudLayer.ref, { visible: false }); }
+            // probe 1/s: gate may be stuck at NATIVE; dock signature = CarPlay actually foreground
+            busy = true;
+            var penv = Object.assign({}, process.env, { WAYLAND_DISPLAY: 'wayland-0', XDG_RUNTIME_DIR: '/run/wayland' });
+            execFile('winston-grabber', ['-s', 'center', '-n', '1', tmp], { env: penv, timeout: 6000 }, function (perr) {
+                busy = false;
+                if (!perr) {
+                    try {
+                        var pimg = { width: 1920, height: 720, bgr: true, data: fs.readFileSync(tmp) };
+                        if (pimg.data.length >= 1920 * 720 * 4 && dockLikely(pimg)) {
+                            if (++dockStreak >= 2 && !fallbackFront) { fallbackFront = true; dockMiss = 0; log('gate fallback: CarPlay dock in capture, mirroring (gate events=' + gate.events + ' raw=' + gate.raw + ')'); writeStatus(); }
+                        } else dockStreak = 0;
+                    } catch (e) {}
+                }
+                setTimeout(tick, 700);
+            });
+            return;
+        }
         busy = true;
         var env = Object.assign({}, process.env, { WAYLAND_DISPLAY: 'wayland-0', XDG_RUNTIME_DIR: '/run/wayland' });
         execFile('winston-grabber', ['-s', 'center', '-n', '1', tmp], { env: env, timeout: 6000 }, function (err) {
@@ -725,7 +789,12 @@ mkdirp(path.dirname(STATUS_PATH));
             try {
                 var img = { width: 1920, height: 720, bgr: true, data: fs.readFileSync(tmp) };
                 if (img.data.length < 1920 * 720 * 4) throw new Error('short capture ' + img.data.length);
+                if (fallbackFront && !gate.front) {
+                    if (dockLikely(img)) dockMiss = 0;
+                    else if (++dockMiss >= 18) { fallbackFront = false; dockStreak = 0; log('gate fallback: dock gone, hiding'); writeStatus(); }
+                }
                 applyVisible(true);
+                diag.lastFrameAt = Date.now();
                 layers.forEach(function (l, idx) {
                     atlases[idx] = toYUVAtlas(img, l.geo, l.vw, l.vh, atlases[idx], brightness);
                     cr.frame(l.ref, atlases[idx], frames); diag.mapFrames++;
@@ -761,4 +830,4 @@ mkdirp(path.dirname(STATUS_PATH));
 }
 
 if (require.main === module) main();
-module.exports = { configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };
+module.exports = { gateFront: gateFront, dockLikely: dockLikely, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, navLikely: navLikely, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };

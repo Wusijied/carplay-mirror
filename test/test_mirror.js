@@ -239,3 +239,20 @@ var t3 = Date.now(), N4 = 20, batlas = null;
 for (var k4 = 0; k4 < N4; k4++) batlas = m.toYUVAtlas(img2, fgeo, 1088, 480, batlas, 130);
 console.log('fill convert 1088x480 + brightness130: ' + ((Date.now() - t3) / N4).toFixed(1) + ' ms/frame (host CPU)');
 console.log('0.4.3 brightness/host tests passed');
+
+// 0.4.4 gate parsing + dock fallback
+assert.strictEqual(m.gateFront('PROJECTED'), true);
+assert.strictEqual(m.gateFront('NATIVE'), false);
+assert.strictEqual(m.gateFront(0), true);
+assert.strictEqual(m.gateFront({ screenOwner: 1 }), false);
+assert.strictEqual(m.gateFront({ value: 'PROJECTED' }), true);
+assert.strictEqual(m.gateFront({ owner: 'NATIVE' }), false);
+assert.strictEqual(m.gateFront({ x: 1 }), null);
+assert.strictEqual(m.gateFront(null), null);
+var dock = Buffer.alloc(1920 * 720 * 4); // black frame + saturated icon blobs in dock
+for (var yy = 100; yy < 600; yy += 120) for (var xx = 40; xx < 100; xx++) for (var y2 = yy; y2 < yy + 50; y2++) {
+    var ii = (y2 * 1920 + xx) * 4; dock[ii] = 0; dock[ii + 1] = 200; dock[ii + 2] = 255;
+}
+assert.strictEqual(m.dockLikely({ width: 1920, height: 720, data: dock }), true);
+assert.strictEqual(m.dockLikely({ width: 1920, height: 720, data: Buffer.alloc(1920 * 720 * 4) }), false);
+console.log('gate/dock tests passed');
