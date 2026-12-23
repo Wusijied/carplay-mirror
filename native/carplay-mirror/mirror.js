@@ -836,7 +836,7 @@ mkdirp(path.dirname(STATUS_PATH));
     function onHost(t, ev) {
         if (t !== 'map') return;
         diag.hostEvent = ev ? { into: ev.into || '', x: ev.x, y: ev.y, w: ev.w, h: ev.h, shown: ev.shown } : null;
-        var now = !!(ev && ev.into);
+        var now = !!(ev && ev.into && ev.shown !== 0); // hosted but shown nowhere (ID8 photo Dec 23): video under BMW pentagon, status must not claim hosted or theme cuts plate onto stock cluster; retry rebuild then re-offers
         if (now !== hosted) { hosted = now; hostedSince = now ? Date.now() : 0; log('map ' + (hosted ? 'hosted into theme window' : 'back in its own slot')); writeStatus(); }
     }
 
@@ -854,7 +854,7 @@ mkdirp(path.dirname(STATUS_PATH));
             var opts = mr ? { target: target, x: mr.x, y: mr.y, w: mr.w, h: mr.h, vw: mr.vw, vh: mr.vh, fps: ladderFor(target, mode)[ladderIdx][2] }
                           : { target: target, x: geo.dx, y: geo.dy, w: geo.dw, h: geo.dh, vw: vs[0], vh: vs[1], fps: ladderFor(target, mode)[ladderIdx][2] };
             if (target === 'panel') opts.contend = true;   // map slot: no contend, theme hosts it
-            else opts.hosted = true;  // producer layer a host of 'map' may place (theme window); without it the host never lands
+            else { opts.hosted = true; opts.klass = 'content'; opts.z = 1; }  // producer layer a host of 'map' may place (theme window); klass/z match the mapUp themes that host above BMW's pentagon
             var ref = cr.video(opts);
             layers.push({ ref: ref, geo: geo, vw: vs[0], vh: vs[1] });
             atlases.push(null);
@@ -957,7 +957,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.12', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.13', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {
