@@ -18,9 +18,11 @@
  * Map layer sits at MAP_SLOT origin (416,120) like waze-on-cluster's
  * producer layer: the theme host crops src rects in slot pixels, and with
  * no theme running the stock central Map view shows the slot as fallback.
- * HUD (0.3.0): target 'hud' (800x480 slot 0x323) gets only the map + turn
- * card crops composited on black (HUD black = transparent), never the whole
- * interface. See hudConfig/navLikely below.
+ * HUD (0.3.0, map-only since 0.4.8): target 'hud' (800x480 slot 0x323)
+ * gets only the map crop on black (HUD black = transparent) — Gaode
+ * already sends its own turn card to the factory HUD, so no turn-card
+ * crop is composited (it is still sampled for nav detection only).
+ * Never the whole interface. See hudConfig/navLikely below.
  * Sidebar (0.3.1): the CarPlay dock/status sidebar is cropped off the left
  * of the capture before scaling (default 140 px, sidebar:width:N to tune,
  * sidebar:on keeps it). The base project's Dashboard crop starts at x=140
@@ -333,7 +335,7 @@ function sharpenY(atlas, vw, vh, amount) {
 }
 
 
-/* ---- HUD map + turn card (0.3.0) ----
+/* ---- HUD map only (0.3.0; turn card dropped 0.4.8) ----
  * Interface facts (read-only reference, reimplemented here; no GPL code):
  * cluster-render target 'hud' is slot 0x323 on an 800x480 canvas; the part
  * seen through the windshield is about x120..680, y100..380, and BMW's own
@@ -342,9 +344,9 @@ function sharpenY(atlas, vw, vh, amount) {
  * map scales to ~57% of HUD width, rounds corners, crushes the night
  * background to black (HUD black shows as nothing), yields to BMW popups,
  * and auto-disables after cluster restarts; we mirror those behaviours.
- * Layout here: one video layer over the visible window; turn-card crop
- * top-left, map crop right, everything else black so BMW HUD items and the
- * road show through. Video 448x224@3fps = 0.43 MB/s; with map fill
+ * Layout here: one video layer over the visible window; map crop only
+ * (right side, aspect-true), everything else black so BMW HUD items
+ * (incl. Gaode's own factory turn card) and the road show through. Video 448x224@3fps = 0.43 MB/s; with map fill
  * 4.49 MB/s the total is ~4.92 MB/s, under the ~5.5 ceiling. Budget events
  * degrade the HUD ladder first, then the cluster ladder. */
 var HUD_W = 800, HUD_H = 480;
@@ -370,9 +372,12 @@ function hudDefaults() {
         map: { sx: 700, sy: 0, sw: 1120, sh: 720 }
     };
 }
-/* Display rects inside the HUD window (window coords, before size/pos):
- * turn card top-left 220x150, map right 330x240; bottom-left stays black
- * for BMW's speed. Rects are clamped inside the window and out of HUD_BMW. */
+/* Display rect inside the HUD window (window coords, before size/pos):
+ * map only (0.4.8 — Gaode's own turn card already reaches the factory
+ * HUD, so compositing ours duplicated it and caused the seam). Map src
+ * 1120x720 -> 330x212 aspect-true, right side, vertically centred;
+ * bottom-left stays black for BMW's speed. Rect is clamped inside the
+ * window and out of HUD_BMW. */
 function hudGeometry(cfg) {
     var k = Math.max(30, Math.min(100, cfg.sizePct)) / 100;
     function place(r) {
@@ -383,20 +388,12 @@ function hudGeometry(cfg) {
         y = Math.max(HUD_WIN.y, Math.min(HUD_WIN.y + HUD_WIN.h - h, y));
         return { dx: x, dy: y, dw: w, dh: h };
     }
-    // Aspect-true rects (0.4.6 seam fix): turn src 560x255 -> 238x108,
-    // map src 1120x720 -> 330x212; old 220x150 / 330x240 squeezed both
-    // horizontally and left a 10px black gap between the rects (the
-    // vertical seam in-car). Turn now overlaps map by 8px and the
-    // composite feathers that overlap instead of butt-joining.
-    var turn = place({ x: 0, y: 0, w: 238, h: 108 });
-    var map = place({ x: 230, y: 0, w: 330, h: 212 });
-    [turn, map].forEach(function (r) {
-        // never paint over BMW's speed corner: lift/shrink out of it
-        if (r.dx < HUD_BMW.x1 && r.dx + r.dw > HUD_BMW.x0 && r.dy + r.dh > HUD_BMW.y0) {
-            r.dh = Math.max(40, HUD_BMW.y0 - r.dy);
-        }
-    });
-    return { turn: turn, map: map };
+    var map = place({ x: 230, y: 34, w: 330, h: 212 });
+    // never paint over BMW's speed corner: lift/shrink out of it
+    if (map.dx < HUD_BMW.x1 && map.dx + map.dw > HUD_BMW.x0 && map.dy + map.dh > HUD_BMW.y0) {
+        map.dh = Math.max(40, HUD_BMW.y0 - map.dy);
+    }
+    return { map: map };
 }
 /* Effective HUD crop rect: when the sidebar is cropped, HUD crops must not
  * include it — shift/clamp the left edge to the content start (default turn
@@ -509,7 +506,7 @@ function crushBlack(atlas, vw, vh, threshold) {
     }
     return atlas;
 }
-/* Composite turn+map crops into one HUD atlas: start from black, paint each
+/* Composite the map crop into one HUD atlas: start from black, paint each
  * crop into its share of the frame (frame maps 1:1 onto the HUD window),
  * round the outer corners to black, then crush. Reuses toYUVAtlas per crop
  * into scratch atlases and blits luma/chroma blocks. */
@@ -520,8 +517,7 @@ function toHUDAtlas(img, cfg, vw, vh, atlas, scratch) {
     atlas.fill(128, vw * vh);
     var geo = hudGeometry(cfg);
     var parts = [
-        { src: hudCropRect(cfg, 'map'), dst: geo.map },
-        { src: hudCropRect(cfg, 'turn'), dst: geo.turn, featherRight: 6 } // painted last, right edge alpha-ramped over the map
+        { src: hudCropRect(cfg, 'map'), dst: geo.map } // map only (0.4.8): no turn card, no seam
     ];
     scratch = scratch || {};
     parts.forEach(function (part, pi) {
@@ -937,7 +933,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.7', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.8', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {

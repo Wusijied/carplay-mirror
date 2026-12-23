@@ -92,7 +92,7 @@ console.log('clarity tests passed');
 // HUD (0.3.0): geometry inside visible window, BMW speed corner kept clear
 var hcfg = m.hudDefaults();
 var hg = m.hudGeometry(hcfg);
-[ hg.turn, hg.map ].forEach(function (r) {
+[ hg.map ].forEach(function (r) {
     assert.ok(r.dx >= m.HUD_WIN.x && r.dy >= m.HUD_WIN.y, 'hud rect in window');
     assert.ok(r.dx + r.dw <= m.HUD_WIN.x + m.HUD_WIN.w && r.dy + r.dh <= m.HUD_WIN.y + m.HUD_WIN.h, 'hud rect fits window');
     var coversBmw = r.dx < m.HUD_BMW.x1 && r.dx + r.dw > m.HUD_BMW.x0 && r.dy + r.dh > m.HUD_BMW.y0;
@@ -372,20 +372,19 @@ assert.ok(src6.indexOf('fallbackArmed') >= 0 && src6.indexOf('25000') >= 0, 'fal
 assert.ok(src6.indexOf("frontSource: frontSource()") >= 0, 'diag front source');
 console.log('0.4.6 foreground verdict/hysteresis tests passed');
 
-// 0.4.6 HUD seam: contiguous crops, aspect-true rects, overlap feather,
-// no black vertical gap column between turn card and map
+// 0.4.8 HUD map-only: no turn card composited (Gaode sends its own to
+// the factory HUD), single map rect aspect-true, no seam column
 var hcfg6 = m.hudDefaults(), hg6 = m.hudGeometry(hcfg6);
-var turnCrop6 = m.hudCropRect(hcfg6, 'turn'), mapCrop6 = m.hudCropRect(hcfg6, 'map');
-assert.strictEqual(turnCrop6.sx + turnCrop6.sw, mapCrop6.sx, 'crops contiguous at x700, no missing segment');
-assert.ok(hg6.turn.dx + hg6.turn.dw > hg6.map.dx, 'turn rect overlaps map rect (feather zone), no gap');
-assert.ok(Math.abs(hg6.turn.dw / hg6.turn.dh - turnCrop6.sw / turnCrop6.sh) < 0.05, 'turn aspect preserved');
+var mapCrop6 = m.hudCropRect(hcfg6, 'map');
+assert.strictEqual(hg6.turn, undefined, 'no turn rect in HUD geometry');
 assert.ok(Math.abs(hg6.map.dw / hg6.map.dh - mapCrop6.sw / mapCrop6.sh) < 0.05, 'map aspect preserved');
-// bright frame: every column across the seam is painted (no black stripe)
+// bright frame: map area painted edge to edge, turn-card area stays black
 var seamAtlas = m.toHUDAtlas({ width: W, height: H, bgr: true, data: brightData }, hcfg6, 448, 224, null, {});
-var seamRow = 40 * 448;
-for (var sx6 = 170; sx6 <= 200; sx6++)
-    assert.ok(seamAtlas[seamRow + sx6] > 150, 'seam column ' + sx6 + ' painted Y=' + seamAtlas[seamRow + sx6]);
-console.log('0.4.6 HUD seam tests passed');
+var seamRow = 112 * 448;
+for (var sx6 = 190; sx6 <= 440; sx6 += 10)
+    assert.ok(seamAtlas[seamRow + sx6] > 150, 'map column ' + sx6 + ' painted Y=' + seamAtlas[seamRow + sx6]);
+assert.strictEqual(seamAtlas[seamRow + 40], 0, 'left (factory turn card) area stays black');
+console.log('0.4.8 HUD map-only tests passed');
 
 // 0.4.7: strict HUD auto — saturated red music page vetoed + instant hide
 var redMusic = synthFrame([235, 235, 235], [
