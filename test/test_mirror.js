@@ -93,14 +93,23 @@ console.log('clarity tests passed');
 var hcfg = m.hudDefaults();
 var hg = m.hudGeometry(hcfg);
 // 0.4.12 default 120% zoom: wider than window (sides clip), near-full height, upper
-assert.strictEqual(hcfg.sizePct, 120); assert.strictEqual(hcfg.dy, -10);
-assert.ok(hg.map.dw > m.HUD_WIN.w && hg.map.dh <= m.HUD_WIN.h && hg.map.dh > 260, 'default zoom fills height ' + hg.map.dw + 'x' + hg.map.dh);
-assert.strictEqual(hg.map.dy, m.HUD_WIN.y, 'default upper position');
+assert.strictEqual(hcfg.sizePct, 160); assert.strictEqual(hcfg.dy, -10);
+assert.ok(hg.map.dw > m.HUD_WIN.w && hg.map.dh > m.HUD_WIN.h, 'default 160% zoom fills+overflows height ' + hg.map.dw + 'x' + hg.map.dh);
+assert.ok(hg.map.dy < m.HUD_WIN.y, 'default zoom centred upper, clips top/bottom');
 // bandwidth: map fill top + HUD top under 5.5 MB/s ceiling with headroom
 assert.deepStrictEqual(m.HUD_LADDER[0], [560, 280, 4], 'HUD atlas window-native');
 assert.ok(Math.abs(m.hudBytes(0) / 1048576 - 0.90) < 0.02, 'hud top ' + m.hudBytes(0));
 assert.ok(m.mapLadderBytes(0, 'crop') + m.hudBytes(0) < 5.5 * 1048576, 'total under ceiling');
 for (var hi = 1; hi < m.HUD_LADDER.length; hi++) assert.ok(m.hudBytes(hi) < m.hudBytes(hi - 1));
+// 0.4.14 budget: fps-only HUD degrade, HUD priority, recovery to top
+m.HUD_LADDER.forEach(function (l) { assert.deepStrictEqual([l[0], l[1]], [560, 280], 'HUD atlas never shrinks'); });
+var pickTop = m.pickBudget(10 * 1048576, 'map', 'crop', true);
+assert.deepStrictEqual(pickTop, { ladder: 0, hud: 0 }, 'big cap = top rungs (recovery)');
+var pickMid = m.pickBudget(4.0 * 1048576, 'map', 'crop', true);
+assert.strictEqual(pickMid.hud, 0, 'map fps degraded before HUD fps');
+assert.ok(pickMid.ladder > 0, 'map rung degraded under tight cap');
+var pickLow = m.pickBudget(1.0 * 1048576, 'map', 'crop', true);
+assert.ok(pickLow.hud > 0, 'HUD fps degraded only when map exhausted');
 // nav heuristic (0.4.5 multi-feature): synthetic frames
 var brightData = Buffer.alloc(W * H * 4, 220);
 var darkData = Buffer.alloc(W * H * 4, 30);
@@ -214,11 +223,11 @@ console.log('sidebar tests passed');
 // persisted config (0.4.0): defaults, cleaning, save/load round-trip
 var dflt = m.configDefaults();
 assert.strictEqual(dflt.target, 'map'); assert.strictEqual(dflt.hud, 'auto');
-assert.strictEqual(dflt.sidebar, 'crop'); assert.strictEqual(dflt.hudSize, 120); assert.strictEqual(dflt.hudY, -10);
+assert.strictEqual(dflt.sidebar, 'crop'); assert.strictEqual(dflt.hudSize, 160); assert.strictEqual(dflt.hudY, -10);
 var cleaned = m.cleanConfig({ enabled: false, target: 'panel', mode: 'contain', sidebar: 'keep',
     hud: 'on', hudSize: 500, hudX: -999, hudY: 20, junk: 1 });
 assert.strictEqual(cleaned.enabled, false); assert.strictEqual(cleaned.target, 'panel');
-assert.strictEqual(cleaned.hudSize, 160); assert.strictEqual(cleaned.hudX, -200);
+assert.strictEqual(cleaned.hudSize, 240); assert.strictEqual(cleaned.hudX, -200);
 assert.strictEqual(cleaned.junk, undefined);
 assert.deepStrictEqual(m.cleanConfig(null), dflt);
 assert.deepStrictEqual(m.cleanConfig({ target: 'bogus', hud: 'bogus' }).target, 'map');
@@ -478,7 +487,10 @@ var hgZ = m.hudGeometry(hcfgZ);
 assert.ok(hgZ.map.dw >= 890 && hgZ.map.dx < m.HUD_WIN.x - 100, '160% zoom overflow ' + JSON.stringify(hgZ.map));
 var zatlas = m.toHUDAtlas({ width: W, height: H, bgr: true, data: brightData }, hcfgZ, 560, 280, null, {});
 assert.ok(zatlas[140 * 560 + 5] > 150 && zatlas[140 * 560 + 554] > 150, 'zoom clip paints both edges');
-assert.strictEqual(m.cleanConfig({ hudSize: 160 }).hudSize, 160);
+assert.strictEqual(m.cleanConfig({ hudSize: 240 }).hudSize, 240);
+assert.strictEqual(m.hudDefaults().sizePct, 160, '0.4.14 default HUD fills visible height');
+var hgMax = m.hudGeometry(Object.assign(m.hudDefaults(), { sizePct: 240 }));
+assert.ok(hgMax.map.dh > m.HUD_WIN.h && hgMax.map.dw > m.HUD_WIN.w, '240% zoom overflows both axes ' + JSON.stringify(hgMax.map));
 assert.strictEqual(m.cleanConfig({ hudY: 0 }).hudY, 0, 'explicit hudY 0 kept');
 console.log('0.4.12 HUD zoom/clarity tests passed');
 

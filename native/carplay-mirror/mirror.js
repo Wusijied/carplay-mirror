@@ -70,7 +70,7 @@ function mkdirp(dir) {
 }
 function configDefaults() {
     return { enabled: true, target: 'map', mode: 'crop', sidebar: 'crop', sidebarWidth: 140,
-        hud: 'auto', hudSize: 120, hudX: 0, hudY: -10, brightness: 100, hudBrightness: 100 };
+        hud: 'auto', hudSize: 160, hudX: 0, hudY: -10, brightness: 100, hudBrightness: 100 };
 }
 function cleanConfig(c) {
     var d = configDefaults(), o = {};
@@ -81,7 +81,7 @@ function cleanConfig(c) {
     o.sidebar = c.sidebar === 'keep' ? 'keep' : 'crop';
     o.sidebarWidth = Math.max(0, Math.min(480, parseInt(c.sidebarWidth, 10) || d.sidebarWidth));
     o.hud = ['auto', 'on', 'off'].indexOf(c.hud) >= 0 ? c.hud : 'auto';
-    o.hudSize = Math.max(30, Math.min(160, parseInt(c.hudSize, 10) || d.hudSize));
+    o.hudSize = Math.max(30, Math.min(240, parseInt(c.hudSize, 10) || d.hudSize));
     o.hudX = Math.max(-200, Math.min(200, parseInt(c.hudX, 10) || 0));
     o.hudY = Math.max(-150, Math.min(150, parseInt(c.hudY, 10) || (c.hudY === 0 || c.hudY === '0' ? 0 : d.hudY)));
     o.brightness = Math.max(50, Math.min(150, parseInt(c.brightness, 10) || 100));
@@ -374,20 +374,34 @@ function sharpenY(atlas, vw, vh, amount) {
 var HUD_W = 800, HUD_H = 480;
 var HUD_WIN = { x: 120, y: 100, w: 560, h: 280 };   // visible through windshield
 var HUD_BMW = { x0: 120, y0: 235, x1: 350, y1: 380 }; // BMW speed/limit/rev: keep black
+/* 0.4.14: degrade by fps ONLY, never by pixels (same rule as map since
+ * 0.4.7). Old rungs dropped atlas 560->448->336 and budget recovery
+ * never raised it back: clear at start, blurry for the rest of the
+ * drive. Atlas stays window-native 560x280 on every rung. */
 var HUD_LADDER = [
     [560, 280, 4],    // 0.90 MB/s declared; window-native atlas (0.4.12)
     [560, 280, 3],    // 0.67 MB/s
-    [448, 224, 3],    // 0.43 MB/s
-    [448, 224, 2],
-    [336, 168, 1]
+    [560, 280, 2],
+    [560, 280, 1]
 ];
 function hudBytes(i) { var l = HUD_LADDER[i]; return l[0] * l[1] * 1.5 * l[2]; }
+/* Pick rungs for a byte cap from the TOP every time (0.4.14): HUD
+ * clarity first — degrade the cluster/map fps before touching HUD
+ * fps, and a later budget event with a bigger cap automatically
+ * raises both back (old code only ever stepped down). */
+function pickBudget(capBytes, target, mode, hudOn) {
+    var li = 0, hi = 0;
+    function total() { return bytesFor(target, li, mode) + (hudOn ? hudBytes(hi) : 0); }
+    while (li < ladderFor(target, mode).length - 1 && total() > capBytes) li++;
+    while (hudOn && hi < HUD_LADDER.length - 1 && total() > capBytes) hi++;
+    return { ladder: li, hud: hi };
+}
 /* Default crops for Gaode CarPlay (turn card top-left, map body right of it).
  * Layouts differ per app/split-screen; both rects are runtime-configurable
  * via the control socket (hud:crop:turn:x,y,w,h / hud:crop:map:x,y,w,h). */
 function hudDefaults() {
     return {
-        on: true, auto: true, sizePct: 120, dx: 0, dy: -10,
+        on: true, auto: true, sizePct: 160, dx: 0, dy: -10,
         black: 48,            // luma at/below this crushes to pure black; 0 = off
         brightness: 100,      // HUD luma gain %; applied after crush, black stays 0
         sidebarCrop: true, sidebarWidth: 140,
@@ -402,13 +416,13 @@ function hudDefaults() {
  * never by stretching. The rect itself may overlap HUD_BMW; that
  * corner is masked to black in toHUDAtlas so BMW speed/limit shows. */
 function hudGeometry(cfg) {
-    /* 0.4.12: size may exceed 100% (up to 160): the rect then overflows
+    /* 0.4.14: size may exceed 100% (up to 240): the rect then overflows
      * the visible window and toHUDAtlas clips it (zoom, edges cropped —
-     * user-selectable). 100% = contain full width; default 120% nearly
-     * fills the window height. Position centres horizontally, sits
+     * user-selectable). 100% = contain full width; default 160% fills the
+     * visible window height and crops the sides (user: bigger). Position centres horizontally, sits
      * upper (dy default -10) to stay clear of the BMW speed readout;
      * dx/dy still move it, overflow allowed on every side. */
-    var k = Math.max(30, Math.min(160, cfg.sizePct)) / 100;
+    var k = Math.max(30, Math.min(240, cfg.sizePct)) / 100;
     var src = hudSrcRect(cfg);
     var scale = Math.min(HUD_WIN.w * k / src.sw, HUD_WIN.h * k / src.sh);
     var w = Math.round(src.sw * scale), h = Math.round(src.sh * scale);
@@ -871,16 +885,27 @@ mkdirp(path.dirname(STATUS_PATH));
             (bytesFor(target, ladderIdx, mode) / 1048576).toFixed(2) + ' MB/s)' + (hudLayer ? ' hud ' + hudLayer.vw + 'x' + hudLayer.vh + '@' + hudLayer.fps + 'fps ~' + (hudBytes(hudIdx) / 1048576).toFixed(2) + ' MB/s' : ' hud off'));
         writeStatus();
     }
+    var probeSuppressUntil = 0, lastProbeAt = 0;
     function onBudget(capKb, maxKb, why) {
         log('budget ' + capKb + '/' + maxKb + ' KB/s' + (why ? ' ' + why : ''));
-        // Degrade HUD first, then the cluster ladder, until total fits cap.
-        var cap = capKb * 1024 * 0.85;
-        while (hudLayer && hudIdx < HUD_LADDER.length - 1 && bytesFor(target, ladderIdx, mode) + hudBytes(hudIdx) > cap) hudIdx++;
-        var next = ladderIdx, hudBefore = hudIdx, ladderBefore = ladderIdx;
-        while (next < ladderFor(target, mode).length - 1 && bytesFor(target, next, mode) > cap) next++;
-        if (next !== ladderIdx) ladderIdx = next;
-        if (ladderIdx !== ladderBefore || hudIdx !== hudBefore) buildLayers();
+        // Recompute from the top (0.4.14): a recovered cap raises rungs
+        // back automatically; HUD fps is degraded last (pickBudget).
+        var pick = pickBudget(capKb * 1024 * 0.85, target, mode, !!hudLayer);
+        if (pick.ladder > ladderIdx || pick.hud > hudIdx) {
+            if (Date.now() - lastProbeAt < 90000) probeSuppressUntil = Date.now() + 300000; // probe failed: back off
+        }
+        if (pick.ladder !== ladderIdx || pick.hud !== hudIdx) {
+            ladderIdx = pick.ladder; hudIdx = pick.hud; buildLayers();
+        }
     }
+    /* If cluster-render never sends a recovery budget event, probe one
+     * rung up every 45 s (HUD first) until back at the top; a budget
+     * event that pushes us down again suppresses probing for 5 min. */
+    setInterval(function () {
+        if (!cr || Date.now() < probeSuppressUntil) return;
+        if (hudIdx > 0) { hudIdx--; lastProbeAt = Date.now(); buildLayers(); }
+        else if (ladderIdx > 0) { ladderIdx--; lastProbeAt = Date.now(); buildLayers(); }
+    }, 45000);
     connectRender();
     try { buildLayers(); } catch (e) { toolError = toolError || ('layers: ' + e.message); log('buildLayers failed: ' + e.message); }
     // Self-heal: retry cluster-render / layer build until it works (tool may
@@ -946,7 +971,7 @@ mkdirp(path.dirname(STATUS_PATH));
                     if (hp[1] === 'on') { hudCfg.on = true; hudCfg.auto = false; hudDisabled = false; hudErrors = 0; }
                     else if (hp[1] === 'off') hudCfg.on = false;
                     else if (hp[1] === 'auto') { hudCfg.on = true; hudCfg.auto = true; hudDisabled = false; hudErrors = 0; }
-                    else if (hp[1] === 'size') hudCfg.sizePct = Math.max(30, Math.min(160, parseInt(hp[2], 10) || 120));
+                    else if (hp[1] === 'size') hudCfg.sizePct = Math.max(30, Math.min(240, parseInt(hp[2], 10) || 160));
                     else if (hp[1] === 'pos') { var pp = (hp[2] || '0,0').split(','); hudCfg.dx = parseInt(pp[0], 10) || 0; hudCfg.dy = parseInt(pp[1], 10) || 0; }
                     else if (hp[1] === 'black') hudCfg.black = Math.max(0, Math.min(120, parseInt(hp[2], 10) || 0));
                     else if (hp[1] === 'crop' && (hp[2] === 'turn' || hp[2] === 'map')) {
@@ -957,7 +982,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.13', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.14', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, vw: hudLayer ? hudLayer.vw : 0, vh: hudLayer ? hudLayer.vh : 0, fps: hudLayer ? hudLayer.fps : 0, brightness: hudBrightness }, brightness: brightness }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {
@@ -1060,4 +1085,4 @@ mkdirp(path.dirname(STATUS_PATH));
 }
 
 if (require.main === module) main();
-module.exports = { gateFront: gateFront, dockLikely: dockLikely, dockFeatures: dockFeatures, frontVerdict: frontVerdict, frontGate: frontGate, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, hudMapSrcRect: hudMapSrcRect, hudSrcRect: hudSrcRect, navLikely: navLikely, navVeto: navVeto, navFeatures: navFeatures, toMapAtlas: toMapAtlas, mapLayerRect: mapLayerRect, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };
+module.exports = { gateFront: gateFront, dockLikely: dockLikely, dockFeatures: dockFeatures, frontVerdict: frontVerdict, frontGate: frontGate, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, hudMapSrcRect: hudMapSrcRect, hudSrcRect: hudSrcRect, navLikely: navLikely, navVeto: navVeto, navFeatures: navFeatures, toMapAtlas: toMapAtlas, mapLayerRect: mapLayerRect, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, pickBudget: pickBudget, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };
