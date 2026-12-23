@@ -9,6 +9,7 @@
  * CarPlay 是否在前台、当前实际生效的模式。Node 8 兼容写法。
  */
 var net = require('net');
+var fs = require('fs');
 var mgu = require('./kit/mgu');
 
 var CTL_SOCK = process.env.CARPLAY_MIRROR_CTL || '/dev/shm/carplay-mirror/ctl.sock';
@@ -97,7 +98,7 @@ function startSync(ctx) {
     ctx.settings.onChange(push);
     push();
     // 工具可能比应用晚起（或中途重启）：每 5 秒对一次状态，顺带补推配置
-    setInterval(push, 5000);
+    setInterval(push, 3000);
     return state;
 }
 
@@ -112,7 +113,19 @@ function Page(ctx, sync) {
 
     function statusText() {
         var st = sync.status;
-        if (!st) return { t: '镜像工具未运行（请确认 carplay-mirror 已安装）', c: C.amber };
+        if (!st) {
+            var conflict = false, installed = false;
+            try { conflict = fs.existsSync('/var/opt/waze-on-cluster/current') || fs.existsSync('/var/opt/carplay-map/current'); } catch (e) {}
+            try { installed = fs.existsSync('/var/opt/carplay-mirror/current'); } catch (e) {}
+            if (conflict) return { t: '与 Waze 同用一窗：请关掉 waze-on-cluster', c: C.amber };
+            if (!installed) return { t: '工具未安装：请安装 carplay-mirror 工具', c: C.amber };
+            return { t: '工具未运行：请再启动', c: C.amber };
+        }
+        if (st.error) {
+            if (String(st.error).indexOf('conflict') === 0) return { t: '与 Waze 同用一窗：请关掉 waze-on-cluster', c: C.amber };
+            if (String(st.error).indexOf('cluster-render') === 0) return { t: '工具运行中 · cluster-render 未装', c: C.amber };
+            return { t: '工具运行中 · 等待显示，请再启动', c: C.amber };
+        }
         if (!st.enabled) return { t: '工具运行中 · 镜像已关闭', c: C.dim };
         var where = st.target === 'panel' ? '整屏仪表' : '仪表地图窗';
         var hud = st.hud && st.hud.on ? (st.hud.auto ? 'HUD 自动' : 'HUD 常开') : 'HUD 关';

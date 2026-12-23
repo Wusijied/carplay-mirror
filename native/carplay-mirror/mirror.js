@@ -44,6 +44,14 @@ var STATUS_PATH = '/run/waze-on-cluster/status.json'; // theme waze.js reads thi
  * it at startup, so the tool alone restores the last settings. The app's own
  * copy lives in its data/settings.json (kit-persisted). */
 var CONFIG_PATH = process.env.CARPLAY_MIRROR_CONFIG || '/var/lib/carplay-mirror/config.json';
+function mkdirp(dir) {
+    var parts = dir.split('/'), cur = '';
+    for (var i = 0; i < parts.length; i++) {
+        if (!parts[i]) { cur = '/'; continue; }
+        cur = cur === '/' ? '/' + parts[i] : cur + '/' + parts[i];
+        try { fs.mkdirSync(cur); } catch (e) {}
+    }
+}
 function configDefaults() {
     return { enabled: true, target: 'map', mode: 'crop', sidebar: 'crop', sidebarWidth: 140,
         hud: 'auto', hudSize: 100, hudX: 0, hudY: 0 };
@@ -68,7 +76,7 @@ function loadConfig() {
 }
 function saveConfig(c) {
     try {
-        try { fs.mkdirSync(path.dirname(CONFIG_PATH)); } catch (e) {}
+        mkdirp(path.dirname(CONFIG_PATH));
         fs.writeFileSync(CONFIG_PATH, JSON.stringify(cleanConfig(c), null, 1));
     } catch (e) { /* read-only fs: settings still apply until restart */ }
 }
@@ -456,35 +464,59 @@ function main() {
         else if (args[i] === '--target') target = args[++i] === 'panel' ? 'panel' : 'map';
         else if (args[i] === '--disabled') enabled = false;
     }
-    function log(s) { console.log(new Date().toISOString() + ' ' + s); }
-    if (fs.existsSync('/var/opt/waze-on-cluster/current')) {
-        console.error('refused: waze-on-cluster installed (same cluster slot). Uninstall it first.');
-        process.exit(1);
+    var toolError = null;
+    function log(s) {
+        var line = new Date().toISOString() + ' ' + s;
+        console.log(line);
+        try { mkdirp('/dev/shm/carplay-mirror'); fs.appendFileSync('/dev/shm/carplay-mirror/mirror.log', line + '\n'); } catch (e) {}
     }
-    var ClusterRender = loadClient(log);
-    var cr = new ClusterRender('carplay_mirror', '/dev/shm/cluster-render/render.sock');
+    if (fs.existsSync('/var/opt/waze-on-cluster/current') || fs.existsSync('/var/opt/carplay-map/current')) {
+        // Stay alive so the settings app can report the conflict instead of
+        // a bare "not running"; mirror stays off until the conflict is gone.
+        toolError = 'conflict: waze-on-cluster/carplay-map installed (same cluster slot)';
+        enabled = false;
+        log('refused: ' + toolError + '. Uninstall it first, then restart.');
+    }
+    var cr = null;
+    function connectRender() {
+        if (cr || toolError) return !!cr;
+        try {
+            var ClusterRender = loadClient(log);
+            cr = new ClusterRender('carplay_mirror', '/dev/shm/cluster-render/render.sock');
+            cr.on('host', onHost); cr.on('budget', onBudget);
+            cr.on('ready', function () { shown = null; });
+            cr.connect();
+            log('cluster-render connected');
+            return true;
+        } catch (e) {
+            toolError = 'cluster-render: ' + (e && e.message || e);
+            log('cluster-render unavailable: ' + toolError + ' (retrying)');
+            cr = null;
+            return false;
+        }
+    }
     var ladderIdx = 0, layers = [], atlases = [], shown = null;
     var hudCfg = hudDefaults();
     hudCfg.on = cfg.hud !== 'off'; hudCfg.auto = cfg.hud === 'auto';
     hudCfg.sizePct = cfg.hudSize; hudCfg.dx = cfg.hudX; hudCfg.dy = cfg.hudY;
-    hudCfg.sidebarCrop = sidebar.crop; hudCfg.sidebarWidth = sidebar.width; hudIdx = 0, hudLayer = null, hudAtlas = null, hudScratch = {}, hudShown = null, hudErrors = 0, hudDisabled = false, hudTick = 0;
+    hudCfg.sidebarCrop = sidebar.crop; hudCfg.sidebarWidth = sidebar.width;
+    var hudIdx = 0, hudLayer = null, hudAtlas = null, hudScratch = {}, hudShown = null, hudErrors = 0, hudDisabled = false, hudTick = 0;
     var hosted = false;
     var gate = startGate(log, function (front) { log('screenOwner -> ' + (front ? 'PROJECTED (mirror)' : 'NATIVE (hide)')); writeStatus(); });
     function writeStatus() {
-        try {
-            fs.mkdirSync(path.dirname(STATUS_PATH));
-        } catch (e) {}
+mkdirp(path.dirname(STATUS_PATH));
         var showing = enabled && gate.front && target === 'map';
         try { fs.writeFileSync(STATUS_PATH, JSON.stringify(statusObject(showing, target, hosted && showing))); } catch (e) {}
     }
     setInterval(writeStatus, 1000);
-    cr.on('host', function (t, ev) {
+    function onHost(t, ev) {
         if (t !== 'map') return;
         var now = !!(ev && ev.into);
         if (now !== hosted) { hosted = now; log('map ' + (hosted ? 'hosted into theme window' : 'back in its own slot')); writeStatus(); }
-    });
+    }
 
     function buildLayers() {
+        if (!cr) { layers = []; atlases = []; hudLayer = null; writeStatus(); return; }
         layers.forEach(function (l) { try { cr.drop(l.ref); } catch (e) {} });
         layers = []; atlases = [];
         var geos = geometry(mode, target, sidebar);
@@ -507,8 +539,7 @@ function main() {
             (bytesFor(target, ladderIdx, mode) / 1048576).toFixed(2) + ' MB/s)' + (hudLayer ? ' hud ' + hudLayer.vw + 'x' + hudLayer.vh + '@' + hudLayer.fps + 'fps ~' + (hudBytes(hudIdx) / 1048576).toFixed(2) + ' MB/s' : ' hud off'));
         writeStatus();
     }
-    buildLayers();
-    cr.on('budget', function (capKb, maxKb, why) {
+    function onBudget(capKb, maxKb, why) {
         log('budget ' + capKb + '/' + maxKb + ' KB/s' + (why ? ' ' + why : ''));
         // Degrade HUD first, then the cluster ladder, until total fits cap.
         var cap = capKb * 1024 * 0.85;
@@ -517,9 +548,15 @@ function main() {
         while (next < ladderFor(target, mode).length - 1 && bytesFor(target, next, mode) > cap) next++;
         if (next !== ladderIdx) ladderIdx = next;
         buildLayers();
-    });
-    cr.on('ready', function () { shown = null; });
-    cr.connect();
+    }
+    connectRender();
+    try { buildLayers(); } catch (e) { toolError = toolError || ('layers: ' + e.message); log('buildLayers failed: ' + e.message); }
+    // Self-heal: retry cluster-render / layer build until it works (tool may
+    // start before cluster-render, or the conflict may be removed + restart).
+    setInterval(function () {
+        if (!cr && !toolError) { if (connectRender()) { try { buildLayers(); } catch (e) { log('buildLayers retry failed: ' + e.message); } } }
+        else if (toolError && toolError.indexOf('cluster-render:') === 0) { toolError = null; if (connectRender()) { try { buildLayers(); } catch (e) { log('buildLayers retry failed: ' + e.message); } } }
+    }, 10000);
 
     function currentConfig() {
         return { enabled: enabled, target: target, mode: mode,
@@ -539,7 +576,7 @@ function main() {
         buildLayers();
     }
     /* control socket: {"cmd":"enable"|"disable"|"mode:contain"|"mode:crop"|"target:map"|"target:panel"|"status"} */
-    try { fs.mkdirSync(path.dirname(CTL_SOCK)); } catch (e) {}
+    mkdirp(path.dirname(CTL_SOCK));
     try { fs.unlinkSync(CTL_SOCK); } catch (e) {}
     var net = require('net');
     net.createServer(function (sock) {
@@ -578,7 +615,7 @@ function main() {
                     buildLayers();
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
-                sock.write(JSON.stringify({ enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx } }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.1', error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx } }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {
@@ -591,14 +628,14 @@ function main() {
     function applyVisible(want) {
         if (shown === want) return;
         shown = want;
-        layers.forEach(function (l) { cr.set(l.ref, { visible: want }); });
+        layers.forEach(function (l) { try { cr.set(l.ref, { visible: want }); } catch (e) {} });
     }
 
     function tick() {
         var fps = ladderFor(target, mode)[ladderIdx][2];
         var t0 = Date.now();
         function next() { setTimeout(tick, Math.max(0, Math.round(1000 / fps) - (Date.now() - t0))); }
-        if (!enabled || !gate.front || busy) { applyVisible(false); if (hudLayer && hudShown) { hudShown = false; cr.set(hudLayer.ref, { visible: false }); } setTimeout(tick, 300); return; }
+        if (!cr || !enabled || !gate.front || busy) { applyVisible(false); if (hudLayer && hudShown) { hudShown = false; cr.set(hudLayer.ref, { visible: false }); } setTimeout(tick, 300); return; }
         busy = true;
         var env = Object.assign({}, process.env, { WAYLAND_DISPLAY: 'wayland-0', XDG_RUNTIME_DIR: '/run/wayland' });
         execFile('winston-grabber', ['-s', 'center', '-n', '1', tmp], { env: env, timeout: 6000 }, function (err) {
@@ -636,7 +673,7 @@ function main() {
         });
     }
     tick();
-    function end() { try { applyVisible(false); if (hudLayer) cr.set(hudLayer.ref, { visible: false }); } catch (e) {} cr.close(); setTimeout(function () { process.exit(0); }, 150); }
+    function end() { try { applyVisible(false); if (hudLayer) cr.set(hudLayer.ref, { visible: false }); } catch (e) {} try { if (cr) cr.close(); } catch (e) {} setTimeout(function () { process.exit(0); }, 150); }
     process.on('SIGINT', end);
     process.on('SIGTERM', end);
 }

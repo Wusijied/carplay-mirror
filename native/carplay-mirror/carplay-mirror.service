@@ -9,7 +9,7 @@ After=cluster-render.socket winston.service vsomeipd.service local-fs.target
 User=root
 Environment=WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/wayland PATH=/usr/bin:/bin
 ExecStart=/usr/bin/node /var/opt/carplay-mirror/current/mirror.js --target map
-Restart=on-failure
+Restart=always
 RestartSec=5
 
 [Install]

@@ -171,3 +171,10 @@ assert.strictEqual(cleaned.junk, undefined);
 assert.deepStrictEqual(m.cleanConfig(null), dflt);
 assert.deepStrictEqual(m.cleanConfig({ target: 'bogus', hud: 'bogus' }).target, 'map');
 console.log('config tests passed');
+
+// startup regression (0.4.1): strict-mode implicit globals crashed the tool
+// before the control socket existed -> settings app said "tool not running"
+var src = require('fs').readFileSync(__dirname + '/../native/carplay-mirror/mirror.js', 'utf8');
+assert.ok(/var hudIdx = 0/.test(src), 'hudIdx declared');
+assert.ok(!/process\.exit\(1\)/.test(src.split('function main()')[1] || ''), 'main must not exit on conflict/render errors');
+console.log('startup regression tests passed');
