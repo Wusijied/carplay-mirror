@@ -43,18 +43,34 @@ var LADDER = [
     [768, 288, 3]
 ];
 function ladderBytes(i) { var l = LADDER[i]; return l[0] * l[1] * 1.5 * l[2]; }
-/* Map-target ladder: whole 1920x720 contain-fit into the 1088x480 slot is
- * 1088x408 centred; atlas at slot size, ~3.18 MB/s at the top rung. */
+/* Map-target ladders. Scaling chain: capture 1920x720 -> slot -> theme hole
+ * (hosted 1:1 from slot pixels, e.g. Sport Nav hole 1188x448 shows the slot
+ * scaled x1.09, Sport hole 860x450 crops the slot sides; no second big
+ * scale). The big loss is capture->slot, so spend pixels there:
+ *  - mode 'crop' (default, fill): centre-crop capture to the slot aspect
+ *    (1632x720, sides -15%) and fill 1088x480: scale 0.667 vs contain 0.567,
+ *    +18% linear resolution, no letterbox bars.
+ *  - mode 'contain': whole screen into 1088x408 centred, nothing cropped.
+ * Fill top rung 1088x480@6fps = 4.49 MB/s, under the ~5.5 ceiling with
+ * headroom; contain top rung 1088x408@5fps = 3.18 MB/s. */
 var MAP_LADDER = [
-    [1088, 408, 5],    // 0.64 MB/frame -> 3.18 MB/s
+    [1088, 408, 5],
     [960, 360, 5],
     [832, 312, 5],
     [832, 312, 3],
     [640, 240, 3]
 ];
-function mapLadderBytes(i) { var l = MAP_LADDER[i]; return l[0] * l[1] * 1.5 * l[2]; }
-function ladderFor(target) { return target === 'map' ? MAP_LADDER : LADDER; }
-function bytesFor(target, i) { return target === 'map' ? mapLadderBytes(i) : ladderBytes(i); }
+var MAP_FILL_LADDER = [
+    [1088, 480, 6],    // 0.75 MB/frame -> 4.49 MB/s
+    [1088, 480, 5],    // 3.74 MB/s
+    [960, 424, 5],
+    [832, 368, 5],
+    [832, 368, 3],
+    [640, 282, 3]
+];
+function mapLadderBytes(i, mode) { var l = (mode === 'crop' ? MAP_FILL_LADDER : MAP_LADDER)[i]; return l[0] * l[1] * 1.5 * l[2]; }
+function ladderFor(target, mode) { return target === 'map' ? (mode === 'crop' ? MAP_FILL_LADDER : MAP_LADDER) : LADDER; }
+function bytesFor(target, i, mode) { return target === 'map' ? mapLadderBytes(i, mode) : ladderBytes(i); }
 
 /* waze-on-cluster-compatible status (theme shared/waze.js): rewritten ~1/s,
  * stale >10 s means not running. hosted:1 only while cluster-render hosts
@@ -70,6 +86,11 @@ function statusObject(showing, target, hosted) {
  * display rect on the 1920x720 panel + source rect in the 1920x720 capture. */
 function geometry(mode, target) {
     if (target === 'map') {
+        if (mode === 'crop') {
+            // fill the slot: centre-crop capture to slot aspect 1088:480
+            var sw = Math.round(PANEL_H * MAP_W / MAP_H); // 1632, sides -15%
+            return [{ dx: 0, dy: 0, dw: MAP_W, dh: MAP_H, sx: Math.round((PANEL_W - sw) / 2), sy: 0, sw: sw, sh: PANEL_H }];
+        }
         var dh = Math.round(MAP_W * 720 / 1920); // 408
         return [{ dx: 0, dy: Math.round((MAP_H - dh) / 2), dw: MAP_W, dh: dh, sx: 0, sy: 0, sw: PANEL_W, sh: PANEL_H }];
     }
@@ -90,8 +111,8 @@ function geometry(mode, target) {
 
 /* Per-layer video size: scale the ladder frame by the layer's share of the
  * panel width, even dimensions, min 64x32. */
-function layerVideoSize(geo, ladderIdx, target) {
-    if (target === 'map') { var ml = MAP_LADDER[ladderIdx]; return [ml[0], ml[1]]; }
+function layerVideoSize(geo, ladderIdx, target, mode) {
+    if (target === 'map') { var ml = ladderFor('map', mode)[ladderIdx]; return [ml[0], ml[1]]; }
     var base = LADDER[ladderIdx];
     var vw = Math.max(64, Math.round(base[0] * geo.dw / PANEL_W / 2) * 2);
     var vh = Math.max(32, Math.round(base[1] * geo.dh / PANEL_H / 2) * 2);
@@ -101,39 +122,72 @@ function layerVideoSize(geo, ladderIdx, target) {
 function clamp8(v) { return v < 0 ? 0 : v > 255 ? 255 : v | 0; }
 
 /* Capture (BGRA/RGBA raw) source rect -> YUV420 atlas (Y plane, then U|V
- * side by side in the lower half), full-range BT.601, nearest sampling. */
+ * side by side in the lower half), full-range BT.601. Downscale sampling is
+ * a 2x2 box average around each output pixel centre (the capture->slot step
+ * is 0.57-0.67x, so nearest sampling aliases text badly; the box average is
+ * the single biggest clarity win), then a mild unsharp on luma only
+ * (amount 0.35) to restore edge contrast the box + 4:2:0 chroma soften.
+ * The video atlas format is fixed 4:2:0 by cluster-render (no 4:4:4), so
+ * coloured text edges stay chroma-limited; luma carries the readability. */
 function toYUVAtlas(img, geo, vw, vh, atlas) {
     var need = vw * vh + vw * (vh >> 1);
     if (!atlas || atlas.length !== need) atlas = Buffer.alloc(need);
-    var W = img.width, ch = 4, bgr = img.bgr, data = img.data;
-    function rgb(sx, sy, px) {
-        var i = (sy * W + sx) * ch;
-        if (bgr) { px[0] = data[i + 2]; px[1] = data[i + 1]; px[2] = data[i]; }
-        else { px[0] = data[i]; px[1] = data[i + 1]; px[2] = data[i + 2]; }
-    }
+    var W = img.width, H = img.height, ch = 4, bgr = img.bgr, data = img.data;
     var px = [0, 0, 0];
-    var y, x, sx, sy;
+    function rgbAvg(cx, cy) {
+        var x0 = Math.max(0, Math.min(W - 2, Math.round(cx - 0.5)));
+        var y0 = Math.max(0, Math.min(H - 2, Math.round(cy - 0.5)));
+        var i00 = (y0 * W + x0) * ch, i01 = i00 + ch, i10 = i00 + W * ch, i11 = i10 + ch;
+        var c0 = bgr ? 2 : 0, c2 = bgr ? 0 : 2;
+        px[0] = (data[i00 + c0] + data[i01 + c0] + data[i10 + c0] + data[i11 + c0]) * 0.25;
+        px[1] = (data[i00 + 1] + data[i01 + 1] + data[i10 + 1] + data[i11 + 1]) * 0.25;
+        px[2] = (data[i00 + c2] + data[i01 + c2] + data[i10 + c2] + data[i11 + c2]) * 0.25;
+    }
+    var y, x;
+    var colOff = new Int32Array(vw), c0 = bgr ? 2 : 0, c2 = bgr ? 0 : 2;
+    for (x = 0; x < vw; x++) colOff[x] = Math.max(0, Math.min(W - 2, Math.round(geo.sx + (x + 0.5) * geo.sw / vw - 0.5))) * ch;
     for (y = 0; y < vh; y++) {
-        sy = Math.min(img.height - 1, geo.sy + ((y + 0.5) * geo.sh / vh) | 0);
+        var y0 = Math.max(0, Math.min(H - 2, Math.round(geo.sy + (y + 0.5) * geo.sh / vh - 0.5)));
+        var rowOff = y0 * W * ch, rowOff2 = rowOff + W * ch;
         var yi = y * vw;
         for (x = 0; x < vw; x++, yi++) {
-            sx = Math.min(W - 1, geo.sx + ((x + 0.5) * geo.sw / vw) | 0);
-            rgb(sx, sy, px);
-            atlas[yi] = clamp8(0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2]);
+            var i00 = rowOff + colOff[x], i10 = rowOff2 + colOff[x];
+            var r = (data[i00 + c0] + data[i00 + ch + c0] + data[i10 + c0] + data[i10 + ch + c0]) * 0.25;
+            var gg = (data[i00 + 1] + data[i00 + ch + 1] + data[i10 + 1] + data[i10 + ch + 1]) * 0.25;
+            var b = (data[i00 + c2] + data[i00 + ch + c2] + data[i10 + c2] + data[i10 + ch + c2]) * 0.25;
+            atlas[yi] = clamp8(0.299 * r + 0.587 * gg + 0.114 * b);
         }
     }
+    sharpenY(atlas, vw, vh, 0.35);
     var base = vw * vh, half = vw >> 1;
     for (y = 0; y < (vh >> 1); y++) {
-        sy = Math.min(img.height - 1, geo.sy + ((2 * y + 1) * geo.sh / vh) | 0);
+        var ccy = geo.sy + (2 * y + 1) * geo.sh / vh;
         var row = base + y * vw;
         for (x = 0; x < half; x++) {
-            sx = Math.min(W - 1, geo.sx + ((2 * x + 1) * geo.sw / vw) | 0);
-            rgb(sx, sy, px);
+            rgbAvg(geo.sx + (2 * x + 1) * geo.sw / vw, ccy);
             atlas[row + x] = clamp8(-0.168736 * px[0] - 0.331264 * px[1] + 0.5 * px[2] + 128);
             atlas[row + half + x] = clamp8(0.5 * px[0] - 0.418688 * px[1] - 0.081312 * px[2] + 128);
         }
     }
     return atlas;
+}
+
+/* In-place unsharp on the Y plane, rolling two source rows so no full-frame
+ * copy is allocated. Edge pixels are left as-is. */
+function sharpenY(atlas, vw, vh, amount) {
+    if (vw < 3 || vh < 3 || !amount) return;
+    var prev = Buffer.alloc(vw), cur = Buffer.alloc(vw), tmp;
+    atlas.copy(prev, 0, 0, vw);
+    for (var y = 1; y < vh - 1; y++) {
+        var row = y * vw;
+        atlas.copy(cur, 0, row, row + vw);
+        for (var x = 1; x < vw - 1; x++) {
+            var c = cur[x];
+            var blur = (prev[x] + atlas[row + vw + x] + cur[x - 1] + cur[x + 1]) * 0.25;
+            atlas[row + x] = clamp8(c + amount * (c - blur));
+        }
+        tmp = prev; prev = cur; cur = tmp;
+    }
 }
 
 /* ---- CarPlay gate (SOME/IP CarPlayManager.onScreenChange) ---- */
@@ -182,7 +236,7 @@ function loadClient(log) {
 
 function main() {
     var args = process.argv.slice(2);
-    var mode = 'contain', target = 'map', enabled = true;
+    var mode = 'crop', target = 'map', enabled = true;
     for (var i = 0; i < args.length; i++) {
         if (args[i] === '--mode') mode = args[++i];
         else if (args[i] === '--target') target = args[++i] === 'panel' ? 'panel' : 'map';
@@ -217,16 +271,16 @@ function main() {
         layers = []; atlases = [];
         var geos = geometry(mode, target);
         geos.forEach(function (geo) {
-            var vs = layerVideoSize(geo, ladderIdx, target);
-            var opts = { target: target, x: geo.dx, y: geo.dy, w: geo.dw, h: geo.dh, vw: vs[0], vh: vs[1], fps: ladderFor(target)[ladderIdx][2] };
+            var vs = layerVideoSize(geo, ladderIdx, target, mode);
+            var opts = { target: target, x: geo.dx, y: geo.dy, w: geo.dw, h: geo.dh, vw: vs[0], vh: vs[1], fps: ladderFor(target, mode)[ladderIdx][2] };
             if (target === 'panel') opts.contend = true;   // map slot: no contend, theme hosts it
             var ref = cr.video(opts);
             layers.push({ ref: ref, geo: geo, vw: vs[0], vh: vs[1] });
             atlases.push(null);
         });
         shown = null;
-        log('layers: target=' + target + ' mode=' + mode + ' ladder=' + ladderIdx + ' (' + ladderFor(target)[ladderIdx].join('x@') + 'fps, ~' +
-            (bytesFor(target, ladderIdx) / 1048576).toFixed(2) + ' MB/s)');
+        log('layers: target=' + target + ' mode=' + mode + ' ladder=' + ladderIdx + ' (' + ladderFor(target, mode)[ladderIdx].join('x@') + 'fps, ~' +
+            (bytesFor(target, ladderIdx, mode) / 1048576).toFixed(2) + ' MB/s)');
         writeStatus();
     }
     buildLayers();
@@ -234,7 +288,7 @@ function main() {
         log('budget ' + capKb + '/' + maxKb + ' KB/s' + (why ? ' ' + why : ''));
         // Step down until the ladder fits the reported cap with 15% headroom.
         var cap = capKb * 1024 * 0.85, next = ladderIdx;
-        while (next < ladderFor(target).length - 1 && bytesFor(target, next) > cap) next++;
+        while (next < ladderFor(target, mode).length - 1 && bytesFor(target, next, mode) > cap) next++;
         if (next !== ladderIdx) { ladderIdx = next; buildLayers(); }
     });
     cr.on('ready', function () { shown = null; });
@@ -254,7 +308,7 @@ function main() {
                 var m; try { m = JSON.parse(line); } catch (e) { return; }
                 if (m.cmd === 'enable') { enabled = true; writeStatus(); }
                 else if (m.cmd === 'disable') { enabled = false; writeStatus(); }
-                else if (m.cmd === 'mode:contain' || m.cmd === 'mode:crop') { mode = m.cmd.slice(5); buildLayers(); }
+                else if (m.cmd === 'mode:contain' || m.cmd === 'mode:crop') { mode = m.cmd.slice(5); ladderIdx = 0; buildLayers(); }
                 else if (m.cmd === 'target:map' || m.cmd === 'target:panel') { target = m.cmd.slice(7); ladderIdx = 0; buildLayers(); }
                 sock.write(JSON.stringify({ enabled: enabled, mode: mode, target: target, front: gate.front, hosted: hosted, ladder: ladderIdx }) + '\n');
             });
@@ -270,7 +324,7 @@ function main() {
     }
 
     function tick() {
-        var fps = ladderFor(target)[ladderIdx][2];
+        var fps = ladderFor(target, mode)[ladderIdx][2];
         var t0 = Date.now();
         function next() { setTimeout(tick, Math.max(0, Math.round(1000 / fps) - (Date.now() - t0))); }
         if (!enabled || !gate.front || busy) { applyVisible(false); setTimeout(tick, 300); return; }
@@ -300,4 +354,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H };
+module.exports = { geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H };

@@ -53,3 +53,38 @@ assert.deepStrictEqual(m.statusObject(true, 'map', true), { state: 'showing', ta
 assert.deepStrictEqual(m.statusObject(true, 'map', false), { state: 'showing', target: 'map' });
 assert.deepStrictEqual(m.statusObject(false, 'map', false), { state: 'idle', target: 'map' });
 console.log('map-target tests passed');
+
+// map fill mode (default): centre-crop to slot aspect, fills 1088x480
+g = m.geometry('crop', 'map');
+assert.strictEqual(g.length, 1);
+assert.strictEqual(g[0].dw, 1088); assert.strictEqual(g[0].dh, 480);
+assert.strictEqual(g[0].dx, 0); assert.strictEqual(g[0].dy, 0);
+assert.strictEqual(g[0].sw, 1632); assert.strictEqual(g[0].sh, 720);
+assert.strictEqual(g[0].sx, 144); // (1920-1632)/2, sides -15%
+assert.deepStrictEqual(m.layerVideoSize(g[0], 0, 'map', 'crop'), [1088, 480]);
+assert.ok(Math.abs(m.mapLadderBytes(0, 'crop') / 1048576 - 4.49) < 0.05, 'fill top ' + m.mapLadderBytes(0, 'crop'));
+assert.ok(m.mapLadderBytes(0, 'crop') < 5.0 * 1048576, 'fill under ceiling with headroom');
+for (var q = 1; q < m.MAP_FILL_LADDER.length; q++) assert.ok(m.mapLadderBytes(q, 'crop') < m.mapLadderBytes(q - 1, 'crop'));
+// box sampling: half black / half white capture -> smooth mid-grey at boundary, no nearest aliasing step
+var data2 = Buffer.alloc(W * H * 4);
+for (var yy = 0; yy < H; yy++) for (var xx = 0; xx < W; xx++) { var v = xx < W / 2 ? 0 : 255, ii = (yy * W + xx) * 4; data2[ii] = data2[ii + 1] = data2[ii + 2] = v; data2[ii + 3] = 255; }
+var img2 = { width: W, height: H, bgr: true, data: data2 };
+var fgeo = m.geometry('crop', 'map')[0];
+var fatlas = m.toYUVAtlas(img2, fgeo, 1088, 480, null);
+var midRow = 240 * 1088;
+assert.ok(fatlas[midRow + 100] < 10, 'left black Y=' + fatlas[midRow + 100]);
+assert.ok(fatlas[midRow + 988] > 245, 'right white Y=' + fatlas[midRow + 988]);
+var boundary = [];
+for (var bx = 540; bx <= 548; bx++) boundary.push(fatlas[midRow + bx]);
+assert.ok(boundary.some(function (v) { return v > 40 && v < 215; }), 'box-averaged boundary has mid values: ' + boundary.join(','));
+// sharpen: step edge contrast increases, flat area unchanged
+var sy = Buffer.alloc(16 * 16, 100);
+for (var r2 = 0; r2 < 16; r2++) for (var c2 = 8; c2 < 16; c2++) sy[r2 * 16 + c2] = 160;
+m.sharpenY(sy, 16, 16, 0.35);
+assert.ok(sy[8 * 16 + 7] < 100 && sy[8 * 16 + 8] > 160, 'unsharp overshoot ' + sy[8 * 16 + 7] + '/' + sy[8 * 16 + 8]);
+assert.strictEqual(sy[8 * 16 + 2], 100, 'flat area unchanged');
+// perf: fill-mode conversion incl. box+sharpen
+var t1 = Date.now(), N2 = 20;
+for (var k2 = 0; k2 < N2; k2++) fatlas = m.toYUVAtlas(img2, fgeo, 1088, 480, fatlas);
+console.log('fill convert 1088x480 box+sharpen: ' + ((Date.now() - t1) / N2).toFixed(1) + ' ms/frame (host CPU)');
+console.log('clarity tests passed');
