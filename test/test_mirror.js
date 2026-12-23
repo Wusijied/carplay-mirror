@@ -497,5 +497,5 @@ console.log('0.4.12 HUD zoom/clarity tests passed');
 // 0.4.13 hosted-but-shown-nowhere (ID8 photo Dec 23): status must not claim hosted,
 // producer layer carries klass content z 1 like the themes that host above BMW's pentagon
 assert.ok(src.indexOf('ev.shown !== 0') >= 0, 'hosted requires shown');
-assert.ok(src.indexOf("opts.klass = 'content'; opts.z = 1") >= 0, 'producer klass/z');
+assert.ok(src.indexOf("opts.klass = 'content'; opts.z = 0") >= 0, 'producer klass/z0 like Waze');
 console.log('0.4.13 host shown tests passed');

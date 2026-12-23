@@ -144,6 +144,7 @@ function Page(ctx, sync) {
         var t = '诊断：帧 ' + (d.mapFrames || 0) + ' · 前台 ' + (st.front ? '是' : '否') +
             ' · hosted ' + (st.hosted ? '是' : '否') + ' · host_layers ' + (d.hostLayers ? '是' : '否') +
             ' · status ' + sf;
+        var he = d.hostEvent; t += ' · v' + (st.version || '?') + '/0.4.15 shown=' + (he ? he.shown : '无') + (he && he.into ? ' host=' + he.x + ',' + he.y + ' ' + he.w + 'x' + he.h : '');
         if (d.refused) t += ' · 拒绝 ' + d.refused;
         return t;
     }
