@@ -332,3 +332,6 @@ Build note: waze-on-cluster/cluster-render are native C++ and build via
 `make target` in their directories using the upstream Docker toolchain
 (Ubuntu 18.04 amd64); the store builder runs each component's declared
 build. They were not compiled in the merge environment (no Docker).
+Card fonts are stored base64-encoded (`fonts/*.font.b64`, decoded by
+`make target`); upstream binary test fixtures
+(`native/waze-on-cluster/test/data/*.h264`, `*.rtp`) are not included.

@@ -296,7 +296,13 @@ $(BUILD)/host/turn_card_preview: tools/turn_card_preview.cpp $(CARD_SRC) src/tur
 	$(CXX) $(CXXFLAGS) $(CARD_FONTS) -Isrc -I$(CR)/src -o $@ tools/turn_card_preview.cpp $(CARD_SRC) $(CR)/src/log.cpp -lpthread
 
 # ---- target binary (in Docker) --------------------------------------------
-target: daemons-target
+# carplay-mirror merge: card fonts ship base64-encoded (fonts/*.font.b64)
+# because this repository is pushed through a UTF-8-only channel; decode
+# them back to the upstream binary fonts before building/packaging.
+decode-fonts:
+	@for f in fonts/*.font.b64; do out=$${f%.b64}; if [ ! -f $$out ]; then base64 -d $$f > $$out; echo "decoded $$out"; fi; done
+
+target: decode-fonts daemons-target
 	$(DOCKER_IMAGE)
 	docker run --rm --platform linux/amd64 --user "$$(id -u):$$(id -g)" -v "$(CURDIR):/w" -v "$(abspath $(CR)):/cr" -w /w $(IMAGE) \
 		make -s -j$(JOBS) BUILD=$(BUILD) CR=/cr target-in-docker
