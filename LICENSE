@@ -1,12 +1,18 @@
-Mozilla Public License Version 2.0
-==================================
+GNU GENERAL PUBLIC LICENSE Version 3, 29 June 2007
+==================================================
 
-The prototype code in this repository (native/carplay-mirror,
-test) is licensed under MPL-2.0.
-Full text: https://www.mozilla.org/en-US/MPL/2.0/
+This project as a whole is licensed under GPL-3.0-or-later.
+Full text: LICENSE-GPL-3.0.txt in this repository root
+(https://www.gnu.org/licenses/gpl-3.0.txt).
 
-Attribution / third-party components:
-- Design approach inspired by Brusk-eng/carplay-map-cluster (MPL-2.0);
-  this is a clean reimplementation, no code copied.
-- cluster-render (GPL-3.0-or-later) is NOT bundled; its client is
-  loaded at runtime from the copy already installed on the car.
+Merged components and attribution:
+- native/waze-on-cluster and native/cluster-render are copied from
+  robertnisipeanu/idrive-apps (commit 1c96bd5, waze-on-cluster@0.21.1,
+  cluster-render@0.11.0), Copyright (C) Robert Nisipeanu and contributors,
+  GPL-3.0-or-later. Their LICENSE/LICENSES files are kept in place.
+  Modifications in this merge: none to upstream source files; they are
+  shipped as components of this repository alongside carplay-mirror.
+- native/carplay-mirror, apps/carplay_mirror and test were originally
+  MPL-2.0 (design inspired by Brusk-eng/carplay-map-cluster, MPL-2.0,
+  clean reimplementation); as part of this combined work they are now
+  distributed under GPL-3.0-or-later.

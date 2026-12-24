@@ -307,3 +307,28 @@ Store 里卸载工具 `carplay-mirror` 与设置应用 `CarPlay 镜像` 即可�
 本原型为重新实现，未复制其代码）；cluster-render 为 GPL-3.0-or-later，
 运行时加载车上已安装的客户端，不随包分发。kit/ 与 oap-sdk/ 复制自
 Wusijied/apps（kit 为 MIT，见 kit/LICENSE），用于 Store 在车上构建设置应用。
+
+## 0.5.0 GPL merge: one project, mirror + background map
+
+Since 0.5.0 this repository is a single GPL-3.0-or-later project that
+contains both producers:
+
+- `native/carplay-mirror` + `apps/carplay_mirror` — whole-interface
+  CarPlay mirror (cluster map window / panel / HUD, HUD always-on).
+- `native/waze-on-cluster` (0.21.1) — background CarPlay second-screen
+  map stream, copied from robertnisipeanu/idrive-apps commit `1c96bd5`
+  (GPL-3.0-or-later, Copyright Robert Nisipeanu; upstream LICENSE files
+  kept in place, source unmodified).
+- `native/cluster-render` (0.11.0) — shared renderer both producers draw
+  through, copied from the same upstream commit (GPL-3.0-or-later).
+
+Install: add this repository as an update source and install
+carplay-mirror; its `requires` pull in waze-on-cluster and
+cluster-render from the same source, so one source installs the whole
+stack. Per-surface source choice (仪表显示 / HUD 显示: 镜像 / 导航地图)
+and background fallback arbitration work as in 0.4.18.
+
+Build note: waze-on-cluster/cluster-render are native C++ and build via
+`make target` in their directories using the upstream Docker toolchain
+(Ubuntu 18.04 amd64); the store builder runs each component's declared
+build. They were not compiled in the merge environment (no Docker).

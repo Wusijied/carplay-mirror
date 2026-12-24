@@ -148,7 +148,7 @@ function Page(ctx, sync) {
         var hud = st.hud && st.hud.on ? (st.hud.auto ? 'HUD 自动' : 'HUD 常显') : 'HUD 关';
         var src = '仪表' + (st.mapActive ? '镜像' : '导航地图') + ' · HUD ' + (st.hudActive ? '镜像' : '导航地图');
         if (!st.bgMapPresent && (!st.mapActive || !st.hudActive))
-            return { t: '工具运行中 · ' + src + ' · 未安装地图应用（Maps on Cluster）', c: C.amber };
+            return { t: '工具运行中 · ' + src + ' · 地图组件未运行（随镜像一同安装）', c: C.amber };
         return { t: '工具运行中 · ' + where + ' · ' + hud + ' · ' + src + (st.front ? ' · CarPlay 在前台' : ' · 等待 CarPlay'), c: st.front ? C.green : C.dim };
     }
 
@@ -160,7 +160,7 @@ function Page(ctx, sync) {
         var t = '诊断：帧 ' + (d.mapFrames || 0) + ' · 前台 ' + (st.front ? '是' : '否') +
             ' · hosted ' + (st.hosted ? '是' : '否') + ' · host_layers ' + (d.hostLayers ? '是' : '否') +
             ' · status ' + sf;
-        var he = d.hostEvent; t += ' · v' + (st.version || '?') + '/0.4.18 shown=' + (he ? he.shown : '无') + (he && he.into ? ' host=' + he.x + ',' + he.y + ' ' + he.w + 'x' + he.h : '');
+        var he = d.hostEvent; t += ' · v' + (st.version || '?') + '/0.5.0 shown=' + (he ? he.shown : '无') + (he && he.into ? ' host=' + he.x + ',' + he.y + ' ' + he.w + 'x' + he.h : '');
         if (d.refused) t += ' · 拒绝 ' + d.refused;
         return t;
     }
