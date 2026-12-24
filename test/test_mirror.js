@@ -222,7 +222,7 @@ console.log('sidebar tests passed');
 
 // persisted config (0.4.0): defaults, cleaning, save/load round-trip
 var dflt = m.configDefaults();
-assert.strictEqual(dflt.target, 'map'); assert.strictEqual(dflt.hud, 'auto');
+assert.strictEqual(dflt.target, 'map'); assert.strictEqual(dflt.hud, 'on', '0.4.17 HUD default always-on');
 assert.strictEqual(dflt.sidebar, 'crop'); assert.strictEqual(dflt.hudSize, 160); assert.strictEqual(dflt.hudY, -10);
 var cleaned = m.cleanConfig({ enabled: false, target: 'panel', mode: 'contain', sidebar: 'keep',
     hud: 'on', hudSize: 500, hudX: -999, hudY: 20, junk: 1 });
@@ -231,6 +231,8 @@ assert.strictEqual(cleaned.hudSize, 240); assert.strictEqual(cleaned.hudX, -200)
 assert.strictEqual(cleaned.junk, undefined);
 assert.deepStrictEqual(m.cleanConfig(null), dflt);
 assert.deepStrictEqual(m.cleanConfig({ target: 'bogus', hud: 'bogus' }).target, 'map');
+assert.strictEqual(m.cleanConfig({ hud: 'bogus' }).hud, 'on', 'bogus hud falls back to always-on');
+assert.strictEqual(m.cleanConfig({ hud: 'auto' }).hud, 'auto', 'auto still selectable');
 console.log('config tests passed');
 
 // startup regression (0.4.1): strict-mode implicit globals crashed the tool

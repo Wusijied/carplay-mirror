@@ -74,17 +74,17 @@
    "type": "choice"
   },
   {
-   "default": "auto",
+   "default": "on",
    "key": "hud",
-   "label": "HUD 地图与转向卡",
+   "label": "HUD 模式",
    "options": [
     [
-     "auto",
-     "自动（导航时显示）"
+     "on",
+     "常显（导航/音乐/主页都显示）"
     ],
     [
-     "on",
-     "常开"
+     "auto",
+     "自动（只导航时显示）"
     ],
     [
      "off",
@@ -195,5 +195,5 @@
  ],
  "title": "CarPlay 镜像",
  "vendor": "custom",
- "version": "0.4.16"
+ "version": "0.4.17"
 }

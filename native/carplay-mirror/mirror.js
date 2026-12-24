@@ -25,7 +25,7 @@
  * 'hud' (800x480 slot 0x323) gets the WHOLE CarPlay interface (dock
  * cropped per sidebar setting) contain-fit into the visible window —
  * no half-map crop, no bottom-left mask. Turn/map crops are still
- * sampled for nav detection only (auto shows only while navigating).
+ * sampled for nav detection only (hud auto = nav only; default since 0.4.17 is hud on = always while CarPlay is foreground, music/home included; native BMW still hides).
  * HUD clarity (0.4.12): atlas is window-native 560x280 (was 448x224
  * upscaled 1.25x), default size 120% (nearly fills window height,
  * sides clip), size up to 160% zoom; footprint-spread box sampling +
@@ -70,7 +70,7 @@ function mkdirp(dir) {
 }
 function configDefaults() {
     return { enabled: true, target: 'map', mode: 'crop', sidebar: 'crop', sidebarWidth: 140,
-        hud: 'auto', hudSize: 160, hudX: 0, hudY: -10, brightness: 100, hudBrightness: 100 };
+        hud: 'on', hudSize: 160, hudX: 0, hudY: -10, brightness: 100, hudBrightness: 100 };
 }
 function cleanConfig(c) {
     var d = configDefaults(), o = {};
@@ -80,7 +80,7 @@ function cleanConfig(c) {
     o.mode = c.mode === 'contain' ? 'contain' : 'crop';
     o.sidebar = c.sidebar === 'keep' ? 'keep' : 'crop';
     o.sidebarWidth = Math.max(0, Math.min(480, parseInt(c.sidebarWidth, 10) || d.sidebarWidth));
-    o.hud = ['auto', 'on', 'off'].indexOf(c.hud) >= 0 ? c.hud : 'auto';
+    o.hud = ['auto', 'on', 'off'].indexOf(c.hud) >= 0 ? c.hud : 'on'; // 0.4.17 default always-on (music/home too)
     o.hudSize = Math.max(30, Math.min(240, parseInt(c.hudSize, 10) || d.hudSize));
     o.hudX = Math.max(-200, Math.min(200, parseInt(c.hudX, 10) || 0));
     o.hudY = Math.max(-150, Math.min(150, parseInt(c.hudY, 10) || (c.hudY === 0 || c.hudY === '0' ? 0 : d.hudY)));
@@ -514,27 +514,34 @@ function navFeatures(img, cfg) {
 /* HUD auto show/hide hysteresis: navLikely alone flickers at the boundary.
  * Require 3 consecutive agreeing captures to switch, and hold a shown HUD
  * at least 4 s. Pure state machine for tests. */
-function navGate(state, likely, now, veto) {
-    state = state || { shown: false, streak: 0, since: 0, missSince: 0, vetoSince: 0 };
+function navGate(state, likely, now, veto, strong) {
+    state = state || { shown: false, streak: 0, since: 0, missSince: 0, vetoSince: 0, strongSince: 0 };
     if (!state.shown) {
-        state.missSince = 0; state.vetoSince = 0;
-        state.streak = likely ? state.streak + 1 : 0;
+        state.missSince = 0; state.vetoSince = 0; state.strongSince = 0;
+        state.streak = (likely && !strong) ? state.streak + 1 : 0;
         if (state.streak >= 4) { state.shown = true; state.streak = 0; state.since = now; }
         return state;
     }
-    if (likely && !veto) { state.streak = 0; state.missSince = 0; state.vetoSince = 0; return state; }
+    if (likely && !veto && !strong) { state.streak = 0; state.missSince = 0; state.vetoSince = 0; state.strongSince = 0; return state; }
     /* 0.4.16: while driving the moving map (traffic colours, route line,
      * POI icons, turn-card updates) makes navLikely/veto flap for a frame
      * or two every few seconds; instant veto + 3-frame hide + 4-frame
      * re-show was a visible HUD blink on that cadence. Hide only on
      * SUSTAINED non-nav: veto held 2.5 s, or plain non-nav held 4 s,
-     * and never inside the first 10 s shown. Switching to music/home
-     * still hides, just ~2.5-4 s later instead of instantly. */
+     * and never inside the first 10 s shown.
+     * 0.4.17: that made switching to the music page linger up to ~10 s
+     * (user: music still on HUD). A STRONG music signature (large
+     * saturated album field, no low-saturation map, no turn card — see
+     * navVerdict) cannot be a moving-map flap: sustained 1 s hides at
+     * once, bypassing the 10 s min-hold. Plain/veto hysteresis unchanged,
+     * so driving blink does not come back. */
     if (!state.missSince) state.missSince = now;
     if (veto) { if (!state.vetoSince) state.vetoSince = now; } else state.vetoSince = 0;
+    if (strong) { if (!state.strongSince) state.strongSince = now; } else state.strongSince = 0;
+    var strongSustained = state.strongSince && now - state.strongSince >= 1000;
     var sustained = (state.vetoSince && now - state.vetoSince >= 2500) || (now - state.missSince >= 4000);
-    if (sustained && now - state.since >= 10000) {
-        state.shown = false; state.streak = 0; state.since = now; state.missSince = 0; state.vetoSince = 0;
+    if (strongSustained || (sustained && now - state.since >= 10000)) {
+        state.shown = false; state.streak = 0; state.since = now; state.missSince = 0; state.vetoSince = 0; state.strongSince = 0;
     }
     return state;
 }
@@ -544,19 +551,28 @@ function navGate(state, likely, now, veto) {
  * dark uniform turn card with bright arrow/text, low saturation in
  * both crops, no icon grid, and a saturated-red field vetoes outright.
  * Uncertain = hidden. */
-function navVeto(img, cfg) {
-    var f = navFeatures(img, cfg);
-    return f.redAll > 0.05 || f.satAll > 0.18;
-}
-function navLikely(img, cfg) {
+/* Single-pass verdict: likely / veto / strong from one feature sample
+ * (0.4.17; previously navLikely+navVeto sampled the frame twice).
+ * strong = unmistakable music/home page: a large saturated field
+ * (album art / blurred album background / icon grid) AND no turn-card
+ * structure AND no low-saturation map body. A driving nav frame cannot
+ * look like this for a sustained second — traffic colours and POI icons
+ * keep satAll far below these bars and the card stays put. */
+function navVerdict(img, cfg) {
     var f = navFeatures(img, cfg), t = f.turn;
-    if (f.redAll > 0.05 || f.satAll > 0.18) return false; // music/album veto
+    var veto = f.redAll > 0.05 || f.satAll > 0.18; // music/album veto
     var card = t.dark >= 0.55 && t.modal >= 0.35 &&
                t.bright >= 0.02 && t.bright <= 0.30 && t.sat <= 0.08;
     var mapOk = f.map.sat <= 0.10 && f.map.modal >= 0.18;
     var iconGrid = f.iconRows >= 2 && f.satAll >= 0.05;
-    return card && mapOk && !iconGrid;
+    var bigSaturated = f.satAll >= 0.28 || f.redAll >= 0.15 ||
+                       (f.iconRows >= 3 && f.satAll >= 0.15);
+    var strong = bigSaturated && !card && f.map.sat > 0.05;
+    return { likely: !veto && card && mapOk && !iconGrid, veto: veto, strong: strong };
 }
+function navVeto(img, cfg) { return navVerdict(img, cfg).veto; }
+function navStrong(img, cfg) { return navVerdict(img, cfg).strong; }
+function navLikely(img, cfg) { return navVerdict(img, cfg).likely; }
 /* Crush dark luma to pure black in a YUV420 atlas (HUD black = transparent).
  * Chroma of crushed 2x2 blocks goes neutral so no colour halo remains. */
 function crushBlack(atlas, vw, vh, threshold) {
@@ -1019,7 +1035,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.16', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, vw: hudLayer ? hudLayer.vw : 0, vh: hudLayer ? hudLayer.vh : 0, fps: hudLayer ? hudLayer.fps : 0, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.17', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, vw: hudLayer ? hudLayer.vw : 0, vh: hudLayer ? hudLayer.vh : 0, fps: hudLayer ? hudLayer.fps : 0, brightness: hudBrightness }, brightness: brightness }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {

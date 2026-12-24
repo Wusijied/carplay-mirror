@@ -20,7 +20,7 @@ function configOf(settings) {
         target: settings.get('target') === 'panel' ? 'panel' : 'map',
         mode: settings.get('mode') === 'contain' ? 'contain' : 'crop',
         sidebar: settings.get('sidebar') === 'keep' ? 'keep' : 'crop',
-        hud: ['auto', 'on', 'off'].indexOf(settings.get('hud')) >= 0 ? settings.get('hud') : 'auto',
+        hud: ['auto', 'on', 'off'].indexOf(settings.get('hud')) >= 0 ? settings.get('hud') : 'on',
         hudSize: settings.get('hudSize') || 160,
         hudX: settings.get('hudX') || 0,
         hudY: settings.get('hudY') === undefined || settings.get('hudY') === null ? -10 : settings.get('hudY'),
@@ -82,7 +82,7 @@ var ROWS = [
     { key: 'target', label: '显示位置', opts: [['map', '仪表地图窗'], ['panel', '整屏仪表']] },
     { key: 'mode', label: '画面模式', opts: [['crop', '填满'], ['contain', '等比']] },
     { key: 'sidebar', label: '状态栏', opts: [['crop', '裁掉'], ['keep', '保留']] },
-    { key: 'hud', label: 'HUD 地图', opts: [['auto', '自动'], ['on', '常开'], ['off', '关闭']] },
+    { key: 'hud', label: 'HUD 模式', opts: [['on', '常显'], ['auto', '自动'], ['off', '关闭']] },
     { key: 'hudSize', label: 'HUD 大小', step: 10, min: 30, max: 240, unit: '%' },
     { key: 'hudX', label: 'HUD 左右', step: 20, min: -100, max: 100, unit: 'px' },
     { key: 'hudY', label: 'HUD 上下', step: 20, min: -60, max: 60, unit: 'px' },
@@ -91,6 +91,15 @@ var ROWS = [
 ];
 
 function startSync(ctx) {
+    // 0.4.17 one-time migration: saved 'auto' (old default, pushed every 3s)
+    // would override the new always-on default forever. Force hud='on' once;
+    // afterwards the user's own choice (incl. back to auto) sticks.
+    try {
+        if (!ctx.settings.get('hudAlwaysMigrated')) {
+            ctx.settings.set('hud', 'on');
+            ctx.settings.set('hudAlwaysMigrated', true);
+        }
+    } catch (e) {}
     var state = { status: null, push: null };
     function push() {
         sendCmd({ cmd: 'config', config: configOf(ctx.settings) }, function (st) {
@@ -132,7 +141,7 @@ function Page(ctx, sync) {
         }
         if (!st.enabled) return { t: '工具运行中 · 镜像已关闭', c: C.dim };
         var where = st.target === 'panel' ? '整屏仪表' : '仪表地图窗';
-        var hud = st.hud && st.hud.on ? (st.hud.auto ? 'HUD 自动' : 'HUD 常开') : 'HUD 关';
+        var hud = st.hud && st.hud.on ? (st.hud.auto ? 'HUD 自动' : 'HUD 常显') : 'HUD 关';
         return { t: '工具运行中 · ' + where + ' · ' + hud + (st.front ? ' · CarPlay 在前台，正在镜像' : ' · 等待 CarPlay'), c: st.front ? C.green : C.dim };
     }
 
@@ -144,7 +153,7 @@ function Page(ctx, sync) {
         var t = '诊断：帧 ' + (d.mapFrames || 0) + ' · 前台 ' + (st.front ? '是' : '否') +
             ' · hosted ' + (st.hosted ? '是' : '否') + ' · host_layers ' + (d.hostLayers ? '是' : '否') +
             ' · status ' + sf;
-        var he = d.hostEvent; t += ' · v' + (st.version || '?') + '/0.4.16 shown=' + (he ? he.shown : '无') + (he && he.into ? ' host=' + he.x + ',' + he.y + ' ' + he.w + 'x' + he.h : '');
+        var he = d.hostEvent; t += ' · v' + (st.version || '?') + '/0.4.17 shown=' + (he ? he.shown : '无') + (he && he.into ? ' host=' + he.x + ',' + he.y + ' ' + he.w + 'x' + he.h : '');
         if (d.refused) t += ' · 拒绝 ' + d.refused;
         return t;
     }
