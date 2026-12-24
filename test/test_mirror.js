@@ -251,11 +251,24 @@ ng = m.navGate(ng, true, t + 1000); assert.strictEqual(ng.shown, true, 'four agr
 // alternating boundary samples never hide a shown HUD
 for (var f = 0; f < 20; f++) ng = m.navGate(ng, f % 2 === 0, t + 1000 + f * 200);
 assert.strictEqual(ng.shown, true, 'alternating samples do not flicker HUD off');
-// sustained non-nav hides only after minimum 4s shown
+// 0.4.16 sustained non-nav hides only after 4s sustained + 10s min shown
+// (shown at t+1000; brief moving-map flaps while driving must not blink)
 ng = m.navGate(ng, false, t + 2000); ng = m.navGate(ng, false, t + 2200); ng = m.navGate(ng, false, t + 2400);
 assert.strictEqual(ng.shown, true, 'min show time holds HUD');
-ng = m.navGate(ng, false, t + 5000);
-assert.strictEqual(ng.shown, false, 'sustained non-nav after min time hides');
+ng = m.navGate(ng, true, t + 2600); // flap recovers: miss timer resets
+ng = m.navGate(ng, false, t + 5000); ng = m.navGate(ng, false, t + 8000);
+assert.strictEqual(ng.shown, true, 'non-nav under 4s sustained holds');
+ng = m.navGate(ng, false, t + 11200);
+assert.strictEqual(ng.shown, false, 'sustained non-nav 4s+ after min time hides');
+// brief veto spikes while driving do not hide; sustained veto hides
+var ngv = null;
+for (var vi = 0; vi < 4; vi++) ngv = m.navGate(ngv, true, t + vi * 200);
+assert.strictEqual(ngv.shown, true);
+ngv = m.navGate(ngv, false, t + 12000, true); ngv = m.navGate(ngv, false, t + 13000, true);
+assert.strictEqual(ngv.shown, true, 'veto spike <2.5s holds HUD');
+ngv = m.navGate(ngv, true, t + 13500, false);
+ngv = m.navGate(ngv, false, t + 14000, true); ngv = m.navGate(ngv, false, t + 16600, true);
+assert.strictEqual(ngv.shown, false, 'veto sustained 2.5s+ hides');
 // 0.4.2: map producer layer must carry hosted flag; unchanged config push must not rebuild layers
 var src = require('fs').readFileSync(__dirname + '/../native/carplay-mirror/mirror.js', 'utf8');
 assert.ok(src.indexOf('opts.hosted = true') >= 0, 'map layer hosted flag');
@@ -420,7 +433,9 @@ assert.strictEqual(m.navVeto(redMusic, hcfg), true, 'red music veto ' + JSON.str
 assert.strictEqual(m.navLikely(redMusic, hcfg), false, 'red music hides HUD');
 var ng7 = { shown: true, streak: 0, since: 1000 };
 ng7 = m.navGate(ng7, false, 1500, true);
-assert.strictEqual(ng7.shown, false, 'veto hides immediately, no min-hold');
+assert.strictEqual(ng7.shown, true, '0.4.16: veto no longer instant (driving flap)');
+ng7 = m.navGate(ng7, false, 12000, true);
+assert.strictEqual(ng7.shown, false, 'sustained veto after min-hold hides');
 // nav still shows under strict gates (day + night)
 assert.strictEqual(m.navLikely(navFrame, hcfg), true, 'strict: day nav shows');
 assert.strictEqual(m.navLikely(nightNav, hcfg), true, 'strict: night nav shows');
@@ -499,3 +514,10 @@ console.log('0.4.12 HUD zoom/clarity tests passed');
 assert.ok(src.indexOf('ev.shown !== 0') >= 0, 'hosted requires shown');
 assert.ok(src.indexOf("opts.klass = 'content'; opts.z = 0") >= 0, 'producer klass/z0 like Waze');
 console.log('0.4.13 host shown tests passed');
+
+// 0.4.16 anti-blink wiring: partial rebuilds + budget coalesce + capture tolerance
+var src16 = require('fs').readFileSync(__dirname + '/../native/carplay-mirror/mirror.js', 'utf8');
+assert.ok(src16.indexOf('buildLayers({ hud: true })') >= 0, 'host retry keeps HUD layer');
+assert.ok(src16.indexOf('pendingBudget') >= 0 && src16.indexOf('20000 - (Date.now() - lastBudgetRebuildAt)') >= 0, 'budget rebuild coalesced 20s');
+assert.ok(src16.indexOf('captureFails >= 3') >= 0, 'single capture drop does not blank');
+console.log('0.4.16 anti-blink tests passed');

@@ -1,0 +1,17 @@
+{
+ "id": "carplay_mirror",
+ "version": "0.4.16",
+ "title": "CarPlay \u955c\u50cf",
+ "native": [
+  "certmgr",
+  "codings",
+  "ecu",
+  "nare_logging",
+  "necemapaths",
+  "personalization",
+  "smrf-native-cpp",
+  "someip",
+  "wscpp-client"
+ ],
+ "kit": 1
+}

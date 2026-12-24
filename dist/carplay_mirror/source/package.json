@@ -1,0 +1,25 @@
+{
+  "name": "carplay_mirror",
+  "version": "0.4.16",
+  "description": "CarPlay \u6574\u5c4f\u955c\u50cf\u5230\u4eea\u8868 map \u7a97\u4e0e HUD \u7684\u8bbe\u7f6e\uff1a\u5f00\u5173\u3001\u663e\u793a\u4f4d\u7f6e\u3001\u753b\u9762\u6a21\u5f0f\u3001\u72b6\u6001\u680f\u3001HUD \u5927\u5c0f\u4f4d\u7f6e\u4e0e\u4eae\u5ea6",
+  "main": "javascript/app.js",
+  "private": false,
+  "author": "custom",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=8.7.0"
+  },
+  "oapAppSettings": {
+    "maxDiskUsage": 20971520,
+    "cpuLimit": 60,
+    "memoryThresholdKB": 196608,
+    "priority": "PRIO_LOW",
+    "visibility": "FOREGROUND",
+    "latencyClass": "FOREGROUND",
+    "loggingId": "CPM1",
+    "userLoginRequired": false,
+    "backgroundPriority": 200,
+    "someipManifest": "manifest.json"
+  },
+  "mguAppStartType": "autostart"
+}

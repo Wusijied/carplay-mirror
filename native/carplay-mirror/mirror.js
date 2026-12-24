@@ -515,12 +515,27 @@ function navFeatures(img, cfg) {
  * Require 3 consecutive agreeing captures to switch, and hold a shown HUD
  * at least 4 s. Pure state machine for tests. */
 function navGate(state, likely, now, veto) {
-    state = state || { shown: false, streak: 0, since: 0 };
-    if (veto && state.shown) { state.shown = false; state.streak = 0; state.since = now; return state; } // saturated non-nav: hide now, no min-hold
-    if (likely === state.shown) { state.streak = 0; return state; }
-    if (++state.streak < (likely ? 4 : 3)) return state; // slow to show, faster to hide
-    if (state.shown && now - state.since < 4000) return state;
-    state.shown = likely; state.streak = 0; state.since = now;
+    state = state || { shown: false, streak: 0, since: 0, missSince: 0, vetoSince: 0 };
+    if (!state.shown) {
+        state.missSince = 0; state.vetoSince = 0;
+        state.streak = likely ? state.streak + 1 : 0;
+        if (state.streak >= 4) { state.shown = true; state.streak = 0; state.since = now; }
+        return state;
+    }
+    if (likely && !veto) { state.streak = 0; state.missSince = 0; state.vetoSince = 0; return state; }
+    /* 0.4.16: while driving the moving map (traffic colours, route line,
+     * POI icons, turn-card updates) makes navLikely/veto flap for a frame
+     * or two every few seconds; instant veto + 3-frame hide + 4-frame
+     * re-show was a visible HUD blink on that cadence. Hide only on
+     * SUSTAINED non-nav: veto held 2.5 s, or plain non-nav held 4 s,
+     * and never inside the first 10 s shown. Switching to music/home
+     * still hides, just ~2.5-4 s later instead of instantly. */
+    if (!state.missSince) state.missSince = now;
+    if (veto) { if (!state.vetoSince) state.vetoSince = now; } else state.vetoSince = 0;
+    var sustained = (state.vetoSince && now - state.vetoSince >= 2500) || (now - state.missSince >= 4000);
+    if (sustained && now - state.since >= 10000) {
+        state.shown = false; state.streak = 0; state.since = now; state.missSince = 0; state.vetoSince = 0;
+    }
     return state;
 }
 /* 0.4.7 strict (宁缺毋滥): music page still projected in-car — large
@@ -789,7 +804,7 @@ function main() {
                 // drop refusals during our own rebuild are expected, ignore those.
                 if (/no such layer/.test(reason || '') && op !== 'drop') {
                     var now = Date.now();
-                    if (now - lastRefusedRebuild > 15000) { lastRefusedRebuild = now; setTimeout(function () { log('refused rebuild: recreating layers'); try { buildLayers(); } catch (e) { log('refused rebuild failed: ' + e.message); } }, 2000); }
+                    if (now - lastRefusedRebuild > 15000) { lastRefusedRebuild = now; setTimeout(function () { log('refused rebuild: recreating layers'); try { buildLayers({ hud: true }); } catch (e) { log('refused rebuild failed: ' + e.message); } }, 2000); }
                 }
             });
             cr.on('ready', function () { shown = null; log('cluster-render hello: backend=' + cr.backend + ' host_layers=' + (cr.hostLayers ? '1' : '0') + (cr.hostLayers ? '' : ' (OLD: theme cannot host map; update cluster-render)')); });
@@ -844,8 +859,8 @@ mkdirp(path.dirname(STATUS_PATH));
         if (!hostedSince) { hostedSince = now; return; }
         if (now - hostedSince < 20000) return;
         lastHostRetry = now; hostedSince = now;
-        log('host retry: showing but not hosted for 20s, rebuilding layers (theme running? map-in-theme on? host_layers=' + (cr.hostLayers ? '1' : '0') + ')');
-        try { buildLayers(); } catch (e) { log('host retry rebuild failed: ' + e.message); }
+        log('host retry: showing but not hosted for 20s, rebuilding map layer (HUD kept) (theme running? map-in-theme on? host_layers=' + (cr.hostLayers ? '1' : '0') + ')');
+        try { buildLayers({ hud: true }); } catch (e) { log('host retry rebuild failed: ' + e.message); }
     }, 5000);
     function onHost(t, ev) {
         if (t !== 'map') return;
@@ -854,12 +869,20 @@ mkdirp(path.dirname(STATUS_PATH));
         if (now !== hosted) { hosted = now; hostedSince = now ? Date.now() : 0; log('map ' + (hosted ? 'hosted into theme window' : 'back in its own slot')); writeStatus(); }
     }
 
-    function buildLayers() {
+    function buildLayers(keep) {
+        keep = keep || {};
         if (!cr) { layers = []; atlases = []; hudLayer = null; writeStatus(); return; }
+        /* 0.4.16: partial rebuilds. A map-only rebuild (host retry, map
+         * budget rung) must not drop/recreate the HUD layer, and vice
+         * versa — dropping a live video layer is a visible blink, and
+         * host-retry/budget events while driving made HUD flash. */
+        var keepHud = !!(keep.hud && hudLayer), keepMap = !!(keep.map && layers.length);
+        if (!keepMap) {
         layers.forEach(function (l) { if (!/error|dead|gone/.test(diag.layerStates[l.ref] || '')) { try { cr.drop(l.ref); } catch (e) {} } });
-        layers = []; atlases = []; diag.layerStates = {};
+        layers = []; atlases = [];
         hosted = false; hostedSince = 0; // stale hosted from a dropped layer must not claim the new layer is in the theme window
-        var geos = geometry(mode, target, sidebar);
+        }
+        var geos = keepMap ? [] : geometry(mode, target, sidebar);
         geos.forEach(function (geo) {
             var vs = layerVideoSize(geo, ladderIdx, target, mode);
             // map: layer is ALWAYS the full slot at target origin (0,0,1088x480) so theme
@@ -873,9 +896,9 @@ mkdirp(path.dirname(STATUS_PATH));
             layers.push({ ref: ref, geo: geo, vw: vs[0], vh: vs[1] });
             atlases.push(null);
         });
-        shown = null;
-        if (hudLayer) { if (!/error|dead|gone/.test(diag.layerStates[hudLayer.ref] || '')) { try { cr.drop(hudLayer.ref); } catch (e) {} } hudLayer = null; }
-        if (hudCfg.on && !hudDisabled) {
+        if (!keepMap) shown = null;
+        if (hudLayer && !keepHud) { if (!/error|dead|gone/.test(diag.layerStates[hudLayer.ref] || '')) { try { cr.drop(hudLayer.ref); } catch (e) {} } hudLayer = null; }
+        if (!keepHud && hudCfg.on && !hudDisabled) {
             var hl = HUD_LADDER[hudIdx];
             hudLayer = { ref: cr.video({ target: 'hud', x: HUD_WIN.x, y: HUD_WIN.y, w: HUD_WIN.w, h: HUD_WIN.h, vw: hl[0], vh: hl[1], fps: hl[2] }), vw: hl[0], vh: hl[1], fps: hl[2] };
             hudShown = null;
@@ -885,26 +908,40 @@ mkdirp(path.dirname(STATUS_PATH));
             (bytesFor(target, ladderIdx, mode) / 1048576).toFixed(2) + ' MB/s)' + (hudLayer ? ' hud ' + hudLayer.vw + 'x' + hudLayer.vh + '@' + hudLayer.fps + 'fps ~' + (hudBytes(hudIdx) / 1048576).toFixed(2) + ' MB/s' : ' hud off'));
         writeStatus();
     }
-    var probeSuppressUntil = 0, lastProbeAt = 0;
+    var probeSuppressUntil = 0, lastProbeAt = 0, lastBudgetRebuildAt = 0, pendingBudget = null, budgetTimer = null;
+    function applyBudget(pick) {
+        var mapChanged = pick.ladder !== ladderIdx, hudChanged = pick.hud !== hudIdx;
+        if (!mapChanged && !hudChanged) return;
+        ladderIdx = pick.ladder; hudIdx = pick.hud; lastBudgetRebuildAt = Date.now();
+        buildLayers({ hud: !hudChanged, map: !mapChanged }); // untouched side keeps its live layer: no blink
+    }
     function onBudget(capKb, maxKb, why) {
-        log('budget ' + capKb + '/' + maxKb + ' KB/s' + (why ? ' ' + why : ''));
         // Recompute from the top (0.4.14): a recovered cap raises rungs
         // back automatically; HUD fps is degraded last (pickBudget).
         var pick = pickBudget(capKb * 1024 * 0.85, target, mode, !!hudLayer);
+        if (pick.ladder === ladderIdx && pick.hud === hudIdx) { pendingBudget = null; return; }
+        log('budget ' + capKb + '/' + maxKb + ' KB/s' + (why ? ' ' + why : '') + ' -> ladder ' + pick.ladder + ' hud ' + pick.hud);
         if (pick.ladder > ladderIdx || pick.hud > hudIdx) {
             if (Date.now() - lastProbeAt < 90000) probeSuppressUntil = Date.now() + 300000; // probe failed: back off
         }
-        if (pick.ladder !== ladderIdx || pick.hud !== hudIdx) {
-            ladderIdx = pick.ladder; hudIdx = pick.hud; buildLayers();
-        }
+        /* 0.4.16: cap can oscillate around a rung boundary while driving;
+         * rebuilding on every event blinked HUD every few seconds.
+         * Coalesce: at most one budget rebuild per 20 s, latest pick wins. */
+        var wait = 20000 - (Date.now() - lastBudgetRebuildAt);
+        if (wait <= 0) { applyBudget(pick); return; }
+        pendingBudget = pick;
+        if (!budgetTimer) budgetTimer = setTimeout(function () {
+            budgetTimer = null;
+            if (pendingBudget) { var p2 = pendingBudget; pendingBudget = null; applyBudget(p2); }
+        }, wait);
     }
     /* If cluster-render never sends a recovery budget event, probe one
      * rung up every 45 s (HUD first) until back at the top; a budget
      * event that pushes us down again suppresses probing for 5 min. */
     setInterval(function () {
         if (!cr || Date.now() < probeSuppressUntil) return;
-        if (hudIdx > 0) { hudIdx--; lastProbeAt = Date.now(); buildLayers(); }
-        else if (ladderIdx > 0) { ladderIdx--; lastProbeAt = Date.now(); buildLayers(); }
+        if (hudIdx > 0) { hudIdx--; lastProbeAt = Date.now(); buildLayers({ map: true }); }
+        else if (ladderIdx > 0) { ladderIdx--; lastProbeAt = Date.now(); buildLayers({ hud: true }); }
     }, 45000);
     connectRender();
     try { buildLayers(); } catch (e) { toolError = toolError || ('layers: ' + e.message); log('buildLayers failed: ' + e.message); }
@@ -982,7 +1019,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.15', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, vw: hudLayer ? hudLayer.vw : 0, vh: hudLayer ? hudLayer.vh : 0, fps: hudLayer ? hudLayer.fps : 0, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.16', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, vw: hudLayer ? hudLayer.vw : 0, vh: hudLayer ? hudLayer.vh : 0, fps: hudLayer ? hudLayer.fps : 0, brightness: hudBrightness }, brightness: brightness }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {
@@ -991,7 +1028,7 @@ mkdirp(path.dirname(STATUS_PATH));
     });
 
     var tmp = '/dev/shm/carplay_mirror_cap.rgb';
-    var frames = 0, busy = false;
+    var frames = 0, busy = false, captureFails = 0;
     function applyVisible(want) {
         if (shown === want) return;
         shown = want;
@@ -1029,7 +1066,10 @@ mkdirp(path.dirname(STATUS_PATH));
         var env = Object.assign({}, process.env, { WAYLAND_DISPLAY: 'wayland-0', XDG_RUNTIME_DIR: '/run/wayland' });
         execFile('winston-grabber', ['-s', 'center', '-n', '1', tmp], { env: env, timeout: 6000 }, function (err) {
             busy = false;
-            if (err) { log('capture failed: ' + (err.message || err)); applyVisible(false); setTimeout(tick, 500); return; }
+            if (err) { // 0.4.16: one dropped capture must not blank the cluster/HUD; hide only after 3 in a row
+                if (++captureFails >= 3) { log('capture failed x' + captureFails + ': ' + (err.message || err)); applyVisible(false); if (hudLayer && hudShown) { hudShown = false; cr.set(hudLayer.ref, { visible: false }); } }
+                setTimeout(tick, 500); return; }
+            captureFails = 0;
             try {
                 var img = { width: 1920, height: 720, bgr: true, data: fs.readFileSync(tmp) };
                 if (img.data.length < 1920 * 720 * 4) throw new Error('short capture ' + img.data.length);

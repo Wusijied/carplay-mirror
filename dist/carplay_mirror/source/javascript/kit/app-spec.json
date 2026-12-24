@@ -1,0 +1,199 @@
+{
+ "id": "carplay_mirror",
+ "title": "CarPlay \u955c\u50cf",
+ "version": "0.4.16",
+ "screens": [
+  {
+   "buttons": [
+    [
+     "BTN_SETTINGS",
+     "\u5168\u90e8\u8bbe\u7f6e"
+    ]
+   ],
+   "kind": "canvas",
+   "name": "MAIN",
+   "title": "CarPlay \u955c\u50cf"
+  }
+ ],
+ "settings": [
+  {
+   "default": true,
+   "key": "enabled",
+   "label": "\u955c\u50cf\u5f00\u5173",
+   "type": "bool"
+  },
+  {
+   "default": "map",
+   "key": "target",
+   "label": "\u663e\u793a\u4f4d\u7f6e",
+   "options": [
+    [
+     "map",
+     "\u4eea\u8868\u5730\u56fe\u7a97\uff08\u4e0e\u4e3b\u9898\u540c\u5f00\uff09"
+    ],
+    [
+     "panel",
+     "\u6574\u5c4f\u4eea\u8868\uff08\u5173\u4e3b\u9898\u65f6\uff09"
+    ]
+   ],
+   "type": "choice"
+  },
+  {
+   "default": "crop",
+   "key": "mode",
+   "label": "\u753b\u9762\u6a21\u5f0f",
+   "options": [
+    [
+     "crop",
+     "\u586b\u6ee1\uff08\u88c1\u4e24\u4fa7\uff0c\u66f4\u6e05\u6670\uff09"
+    ],
+    [
+     "contain",
+     "\u7b49\u6bd4\uff08\u6574\u5c4f\u4e0d\u88c1\uff09"
+    ]
+   ],
+   "type": "choice"
+  },
+  {
+   "default": "crop",
+   "key": "sidebar",
+   "label": "CarPlay \u72b6\u6001\u680f",
+   "options": [
+    [
+     "crop",
+     "\u88c1\u6389"
+    ],
+    [
+     "keep",
+     "\u4fdd\u7559"
+    ]
+   ],
+   "type": "choice"
+  },
+  {
+   "default": "auto",
+   "key": "hud",
+   "label": "HUD \u5730\u56fe\u4e0e\u8f6c\u5411\u5361",
+   "options": [
+    [
+     "auto",
+     "\u81ea\u52a8\uff08\u5bfc\u822a\u65f6\u663e\u793a\uff09"
+    ],
+    [
+     "on",
+     "\u5e38\u5f00"
+    ],
+    [
+     "off",
+     "\u5173\u95ed"
+    ]
+   ],
+   "type": "choice"
+  },
+  {
+   "default": 120,
+   "key": "hudSize",
+   "label": "HUD \u5927\u5c0f",
+   "steps": [
+    30,
+    40,
+    50,
+    60,
+    70,
+    80,
+    90,
+    100,
+    110,
+    120,
+    130,
+    140,
+    150,
+    160
+   ],
+   "type": "number",
+   "unit": "%"
+  },
+  {
+   "default": 0,
+   "key": "hudX",
+   "label": "HUD \u5de6\u53f3\u4f4d\u7f6e",
+   "steps": [
+    -100,
+    -80,
+    -60,
+    -40,
+    -20,
+    0,
+    20,
+    40,
+    60,
+    80,
+    100
+   ],
+   "type": "number",
+   "unit": "px"
+  },
+  {
+   "default": -10,
+   "key": "hudY",
+   "label": "HUD \u4e0a\u4e0b\u4f4d\u7f6e",
+   "steps": [
+    -60,
+    -40,
+    -20,
+    0,
+    20,
+    40,
+    60
+   ],
+   "type": "number",
+   "unit": "px"
+  },
+  {
+   "default": 100,
+   "key": "brightness",
+   "label": "\u4eea\u8868\u4eae\u5ea6",
+   "steps": [
+    50,
+    60,
+    70,
+    80,
+    90,
+    100,
+    110,
+    120,
+    130,
+    140,
+    150
+   ],
+   "type": "number",
+   "unit": "%"
+  },
+  {
+   "default": 100,
+   "key": "hudBrightness",
+   "label": "HUD \u4eae\u5ea6",
+   "steps": [
+    50,
+    60,
+    70,
+    80,
+    90,
+    100,
+    110,
+    120,
+    130,
+    140,
+    150
+   ],
+   "type": "number",
+   "unit": "%"
+  }
+ ],
+ "config": null,
+ "startWidget": null,
+ "stateIds": {
+  "MAIN": 1,
+  "SETTINGS": 8
+ }
+}
