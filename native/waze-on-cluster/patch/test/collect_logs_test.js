@@ -1,0 +1,739 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Robert Nisipeanu
+/* collect-logs.sh, run from a copy of the installed folder (the script
+ * beside the patch tools): wifi.txt with stand-in /proc/net/dev, patchd's
+ * band file, journalctl and dmesg; what logs_extra.js adds; patchd's
+ * diagnostics; incidents.txt; and every file of the archive scrubbed, from
+ * fixtures shaped as the car's logs (synthesized). */
+'use strict';
+var assert = require('assert');
+var cp = require('child_process');
+var fs = require('fs');
+var path = require('path');
+var tmp = require('./tmp.js');
+
+var dir = tmp.dir();
+var CUR = path.join(dir, 'current');
+fs.mkdirSync(CUR);
+fs.copyFileSync(path.join(__dirname, '..', '..', 'tools', 'collect-logs.sh'), path.join(CUR, 'collect-logs.sh'));
+fs.readdirSync(path.join(__dirname, '..')).filter(function (n) { return /\.js$/.test(n); }).forEach(function (n) {
+    fs.copyFileSync(path.join(__dirname, '..', n), path.join(CUR, n));
+});
+var SCRIPT = path.join(CUR, 'collect-logs.sh');
+var bin = path.join(dir, 'bin');
+fs.mkdirSync(bin);
+var DEV = path.join(dir, 'net-dev'), BAND = path.join(dir, 'wifi-band.json');
+var KERNEL = path.join(dir, 'journal-kernel'), DMESG = path.join(dir, 'dmesg-out');
+var CONNMAN = path.join(dir, 'journal-connman'), UPLINK = path.join(dir, 'journal-uplink');
+
+/* journalctl -k prints KERNEL, -u connman CONNMAN, -u mgu-uplink UPLINK;
+ * other journalctl calls print nothing */
+fs.writeFileSync(path.join(bin, 'journalctl'), '#!/bin/sh\ncase " $* " in *" -k "*) cat ' + KERNEL + ' 2>/dev/null ;;\n' +
+    '*" -u connman "*) cat ' + CONNMAN + ' 2>/dev/null ;;\n*" -u mgu-uplink "*) cat ' + UPLINK + ' 2>/dev/null ;; esac\nexit 0\n', { mode: 0o755 });
+fs.writeFileSync(path.join(bin, 'dmesg'), '#!/bin/sh\ncat ' + DMESG + ' 2>/dev/null\n', { mode: 0o755 });
+
+/* the network tools (kombi-net.txt) answer at once, never reaching the host's
+ * network; the kombi-net case below sets its own */
+var ENV = Object.assign({}, process.env, { PATH: bin + ':' + process.env.PATH, WOC_PROC_NET_DEV: DEV, WOC_WIFI_FILE: BAND,
+    WOC_PATCH_LOGS_SOCK: path.join(dir, 'none.sock'), WOC_PING: 'true', WOC_STROKE: 'true', WOC_NETSTAT: 'true', WOC_JOURNALCTL: 'true',
+    WOC_PROCESSES_MS: '50' });
+
+// The filter tables exercise the real collector, scrubber and archive.
+// Only the full exports need unrelated probes and network diagnostics.
+var filters = path.join(dir, 'filters');
+fs.mkdirSync(filters);
+fs.writeFileSync(path.join(filters, 'node'), '#!/bin/sh\ncase "$2" in scrub|"$TEST_REPORT") exec "$TEST_NODE" "$@";; esac\n', { mode: 0o755 });
+function filterEnv(env, report) {
+    if (!process.env.WOC_SCANS) return env;
+    return Object.assign({}, env, { TEST_NODE: process.execPath, TEST_REPORT: report || '', PATH: filters + ':' + env.PATH });
+}
+function collect(file) {
+    var out = path.join(dir, 'out-' + Date.now() + Math.random().toString(16).slice(2));
+    fs.mkdirSync(out);
+    var archive = cp.execFileSync('sh', [SCRIPT, '-o', out], { env: filterEnv(ENV), encoding: 'utf8' }).trim();
+    cp.execFileSync('tar', ['-xzf', archive, '-C', out]);
+    var name = path.basename(archive).replace(/\.tar\.gz$/, '');
+    return fs.readFileSync(path.join(out, name, file || 'wifi.txt'), 'utf8');
+}
+
+/* the stand-in unit for logs_extra.js (WOC_LOGS_ROOT) */
+var U = path.join(dir, 'unit'), SNAP = path.join(dir, 'snapshot');
+function mk(rel, text) {
+    var f = path.join(U, rel);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, text);
+    return f;
+}
+/* aapd: a stand-in file, which the aapd patcher's status reads as no
+ * known build and prints the coding of */
+var AAPD = mk('usr/bin/aapd', 'not an aapd build\n');
+var XENV = Object.assign({}, ENV, { WOC_LOGS_ROOT: U, WOC_LOGS_SNAPSHOT: SNAP, WOC_BOOT_ID: path.join(U, 'boot_id'), WOC_AAPD: AAPD });
+
+/* The whole export and kombi-net.txt (their cases below) run in a process
+ * of their own, alongside the others. */
+var part = require('./part.js')(['local', 'net']);
+if (part.name === 'net') {
+    wholeExport();
+    kombiNet();
+    cp.execFileSync('rm', ['-rf', dir]);
+    return;
+}
+part.others.then(function (passed) { if (!passed) process.exitCode = 1; });
+
+var lines = [];
+for (var i = 0; i < 70; i++) lines.push('Nov 05 06:53:' + String(i % 60).padStart(2, '0') + '.000000 mgu kernel: DHCP[p2p-wlan0-1] - REQUEST [TX] ' + i);
+fs.writeFileSync(KERNEL, '[   11.575296] wlan_bridge: port 2(p2p-wlan0-0) entered forwarding state\n' +
+    'Nov 05 06:53:00.000000 mgu kernel: ETHER_TYPE_802_1X[p2p-wlan0-1] [TX]: ver 2, type 3, replay 1\n' +
+    'Nov 05 06:53:00.100000 mgu kernel: DHCP[wlan0] - DISCOVER [TX]\n' + lines.join('\n') + '\n');
+fs.writeFileSync(DEV, 'Inter-|   Receive\n face |bytes packets\n    lo: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n' +
+    '  wlan0: 5 1 0 0 0 0 0 0 6 1 0 0 0 0 0 0\n  p2p-wlan0-0: 100 1 0 0 0 0 0 0 200 1 0 0 0 0 0 0\n' +
+    '  p2p-wlan0-1: 9000000 1 0 0 0 0 0 0 400000 1 0 0 0 0 0 0\n');
+fs.writeFileSync(BAND, '{"band":"2.4","iface":"p2p-wlan0-1","freq":2462}\n');
+
+var w = collect();
+var sections = w.split(/^-- /m).slice(1);
+assert.strictEqual(sections.length, 3, w);
+assert(/^CarPlay Wi-Fi band \(patchd, .*wifi-band\.json\)\n\{"band":"2\.4","iface":"p2p-wlan0-1","freq":2462\}\n$/.test(sections[0]), sections[0]);
+assert.deepStrictEqual(sections[1].split('\n').slice(1, -1).map(function (l) { return l.trim().split(':')[0]; }), ['p2p-wlan0-0', 'p2p-wlan0-1'],
+    'the P2P interfaces only');
+var k = sections[2].split('\n').slice(1, -1);
+assert.strictEqual(k.length, 60, 'the last 60');
+assert(/REQUEST \[TX\] 69$/.test(k[59]) && /REQUEST \[TX\] 10$/.test(k[0]), k[0]);
+assert(!/DHCP\[wlan0\]|entered forwarding/.test(sections[2]), 'only the P2P interfaces\' 802.1X and DHCP lines');
+console.log('ok   wifi.txt: patchd\'s band, the P2P interfaces\' counters, their last 60 802.1X and DHCP lines from the journal');
+
+fs.writeFileSync(KERNEL, '');
+assert.strictEqual(collect('wifi-power.txt'), '-- connman: Wi-Fi and P2P powered on and off, P2P failures (the last 300)\n(none)\n' +
+    '-- kernel: Wi-Fi driver failures (the first 50 and the last 50)\n(none)\n' +
+    '-- mgu-uplink: the car\'s Wi-Fi taken and given back (the last 200)\n(none)\n');
+var cm = [];
+for (i = 0; i < 310; i++) cm.push('Dec 16 07:10:00.' + String(i).padStart(6, '0') + ' mgu connmand[808]: src/technology.c:technology_enable() technology 0x1 enable ' + i);
+fs.writeFileSync(CONNMAN, cm.join('\n') + '\n' + [
+    'Dec 16 07:10:01.000000 mgu connmand[808]: plugins/wifi.c:network_connect() network 0x2 ssid Home Net',
+    'Dec 16 07:10:01.100000 mgu connmand[808]: plugins/wifi.c:network_connect() ssid x]: src/technology.c:technology_enable() Home Net',
+    'Dec 16 07:10:01.200000 mgu connmand[808]: src/technology.c:technology_get() technology 0x1 P2P',
+    'Dec 16 07:10:01.300000 mgu connmand_nxp[808]: src/technology.c:powered_changed() technology 0x1 enabled=0',
+    'Dec 16 07:10:01.500000 mgu connmand[808]: src/technology.c:enable_tethering() Cannot enable tethering yet for Car Hotspot (0/none)',
+    'Dec 16 07:10:01.600000 mgu connmand[808]: src/technology.c:disable_autogo() Cannot stop AUTOGO for DIRECT-Car Hotspot (0/none)',
+    'Dec 16 07:10:01.700000 mgu connmand[808]: src/technology.c:__connman_technology_update_rfkill() index 1 soft 1 hard 0',
+    'Dec 16 07:10:01.800000 mgu connmand[808]: src/technology.c:enable_autogo() Cannot set P2PDeviceConfig yet for DIRECT-Car Hotspot (-16/busy)',
+    'Dec 16 07:10:01.810000 mgu connmand[808]: gsupplicant/supplicant.c:g_supplicant_interface_p2p_group_add() Unable to start p2p group',
+    'Dec 16 07:10:01.820000 mgu connmand[808]: gsupplicant/supplicant.c:interface_p2p_group_add_result() P2P group add failure fi.w1.wpa_supplicant1.UnknownError',
+    'Dec 16 07:10:01.830000 mgu connmand[808]: gsupplicant/supplicant.c:p2p_device_config_result() Unable to set P2P Device configuration: fi.w1.wpa_supplicant1.InvalidArgs',
+    'Dec 16 07:10:01.840000 mgu connmand[808]: gsupplicant/supplicant.c:interface_p2p_group_add_result() ssid Car Hotspot P2P group add failure x',
+    'Dec 16 07:10:02.000000 mgu connmand[808]: src/technology.c:technology_disable() technology 0x1 disable'].join('\n') + '\n');
+var drv = ['dhd_os_send_hang_message: Event HANG sent up', 'dhdpcie_bus_isr: Event HANG send up due to PCIe linkdown',
+    'dhd_prot_ioctl: HANG was sent up earlier. Not talking to the chip', 'dhdpcie_checkdied: TRAP occurred!!',
+    'dhd_bus_cmn_readshared : FW TRAP has occurred, cannot proceed', 'dhd_wl_ioctl: dongle is not up',
+    'dhd_bus_txctl : bus is down. we have nothing to do', 'dhd_check_hang, dhd_bus_init failed -5',
+    'dhdpcie_bus_rxctl: resumed on timeout rxcnt_timeout 1 ioctl_cmd 262 trans_id 9 state 0 busstate=2 ioctl_received=0',
+    '_dhdpcie_download_firmware: failed to download firmware /lib/firmware/bcm/4359/rtecdc.bin',
+    'p2p_ifdel failed, error -110, sent HANG event to wlan0', 'Set P2P in firmware failed, ret=-23',
+    'woal_request_ioctl fail when driver hang', 'EVENT: EVENT_FW_HANG_REPORT reasoncode=3', '==== FW DUMP END: 4096 bytes ====',
+    'WLAN: request_firmware() failed, error code = -2', 'FW download failure @ 2, over max retry count',
+    'Timeout cmd id = 0xa1, act = 0x1', 'wlan: IOCTL timeout 00000000a1b2c3d4 id=0x20001, sub_id=0x20004, wait_option=2, action=1',
+    'dhd_bus_rxctl: Resumed on timeout for previous IOVAR, cannot proceed', 'dhdpcie_bus_isr: BUS is down, not processing the interrupt'];
+var drvDropped = ['wl_cfg80211_connect: SSID Home Net', 'dhd_bus_start: firmware path=/lib/firmware/bcm/4359/rtecdc.bin',
+    'DHCP[p2p-wlan0-1] - REQUEST [TX] 1', 'wlan: SSID Home Net HANG', 'wl_cfg80211: SSID Home Net kernel: dongle is not up',
+    '[dhd] Home Net dongle is not up'];
+fs.writeFileSync(KERNEL, drv.concat(drvDropped).map(function (m, n) {
+    return 'Dec 16 07:10:' + String(n).padStart(2, '0') + '.000000 mgu kernel: ' + m;
+}).join('\n') + '\n');
+var kept = ['the unit woke', 'giving wlan0 back: the car\'s Wi-Fi is off', 'wlan0 off', 'the car\'s Wi-Fi is off',
+    'waiting for the car\'s Wi-Fi to start: waiting for connman to power P2P', 'keeping wlan0: can\'t read wlan0\'s mode: no such device',
+    'unblocked wlan1\'s radio (rfkill2)', 'switched on', 'using the car\'s wpa_supplicant on wlan0',
+    'the car\'s wpa_supplicant started again (:1.99, was :1.7): our networks went with it', 'preparing for sleep',
+    'taking wlan0: the car\'s P2P is powered', 'wlan0 on'];
+var dropped = ['joined "Home Net"', 'connected off', 'connected Home Net', 'could not join Home Net (timed out)', 'wlan0 on 2462 MHz',
+    'the car\'s Wi-Fi is off Home Net', 'connected x]: wifi: taking Home Net',
+    'the car\'s wpa_supplicant: AddNetwork: fi.w1.wpa_supplicant1.InvalidArgs: Home Net'];
+var up = [];
+kept.concat(dropped).forEach(function (m, n) { up.push('Dec 16 07:10:' + String(n).padStart(2, '0') + '.000000 mgu mgu-uplink[900]: wifi: ' + m); });
+fs.writeFileSync(UPLINK, up.join('\n') + '\n');
+var power = collect('wifi-power.txt').split(/^-- /m).slice(1);
+var c = power[0].split('\n').slice(1, -1);
+assert.strictEqual(c.length, 300, 'the last 300');
+assert.deepStrictEqual(c.slice(293).map(function (l) { return l.replace(/^[^\]]*\]: (src\/technology|gsupplicant\/supplicant)\.c:/, ''); }), ['technology_get() technology 0x1 P2P',
+    'powered_changed() technology 0x1 enabled=0', '__connman_technology_update_rfkill() index 1 soft 1 hard 0',
+    'g_supplicant_interface_p2p_group_add() Unable to start p2p group',
+    'interface_p2p_group_add_result() P2P group add failure fi.w1.wpa_supplicant1.UnknownError',
+    'p2p_device_config_result() Unable to set P2P Device configuration: fi.w1.wpa_supplicant1.InvalidArgs',
+    'technology_disable() technology 0x1 disable']);
+assert(/ enable 17$/.test(c[0]), c[0]);
+assert.deepStrictEqual(power[1].split('\n').slice(1, -1).map(function (l) { return l.replace(/^.* kernel: /, ''); }), drv);
+assert.deepStrictEqual(power[2].split('\n').slice(1, -1).map(function (l) { return l.replace(/^[^\]]*\]: wifi: /, ''); }), kept);
+assert(power.join('').indexOf('Home Net') < 0 && power.join('').indexOf('Car Hotspot') < 0, 'no network name');
+
+up = [];
+for (i = 0; i < 205; i++) up.push('Dec 16 07:11:00.' + String(i).padStart(6, '0') + ' mgu mgu-uplink[900]: wifi: taking wlan0: ' + i);
+fs.writeFileSync(UPLINK, up.join('\n') + '\n');
+var u = collect('wifi-power.txt').split(/^-- /m)[3].split('\n').slice(1, -1);
+assert(u.length === 200 && / 5$/.test(u[0]) && / 204$/.test(u[199]), 'the uplink\'s last 200');
+fs.writeFileSync(CONNMAN, '');
+fs.writeFileSync(UPLINK, '');
+var kl = [];
+for (i = 0; i < 105; i++) kl.push('[ ' + (100 + i) + '.000000] dhd_wl_ioctl: dongle is not up ' + i);
+fs.writeFileSync(KERNEL, '');
+fs.writeFileSync(DMESG, kl.join('\n') + '\n');
+var dk = collect('wifi-power.txt').split(/^-- /m)[2].split('\n').slice(1, -1);
+assert.strictEqual(dk.length, 101, 'the first 50, a count, the last 50');
+assert(/ up 0$/.test(dk[0]) && / up 49$/.test(dk[49]) && dk[50] === '(5 lines left out)' && / up 55$/.test(dk[51]) && / up 104$/.test(dk[100]), dk.slice(48, 52).join('|'));
+fs.writeFileSync(DMESG, kl.slice(0, 80).join('\n') + '\n');
+dk = collect('wifi-power.txt').split(/^-- /m)[2].split('\n').slice(1, -1);
+assert(dk.length === 80 && / up 0$/.test(dk[0]) && / up 79$/.test(dk[79]), 'up to 100: every line, in order');
+fs.writeFileSync(DMESG, '');
+console.log('ok   wifi-power.txt: connman\'s technology names, power lines and P2P failures, the Wi-Fi driver\'s failures (from the journal, else dmesg), the uplink\'s take and give-back lines, the driver\'s first 50 and last 50, connman\'s and the uplink\'s last 300 and 200, matched from the message\'s start, no network names');
+
+fs.writeFileSync(KERNEL, '');
+fs.writeFileSync(DMESG, '[   29.966111] ETHER_TYPE_802_1X[p2p-wfd0-1] [TX]: ver 2, type 3, replay 1\n[   30.111144] DHCP[p2p-wfd0-1] - REQUEST [TX]\n');
+w = collect();
+assert(/802\.1X and DHCP lines.*\n\[   29\.966111\] ETHER_TYPE_802_1X\[p2p-wfd0-1\].*\n\[   30\.111144\] DHCP\[p2p-wfd0-1\] - REQUEST \[TX\]\n$/.test(w), w);
+console.log('ok   none in the journal: dmesg\'s, NXP\'s p2p-wfd0-N');
+
+fs.unlinkSync(BAND);
+fs.unlinkSync(DMESG);
+fs.writeFileSync(DEV, 'Inter-|   Receive\n face |bytes packets\n  eth0: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n');
+w = collect();
+assert.strictEqual(w.replace(/\(patchd, [^)]*\)/, '(patchd)').replace(/in \S+\n/, 'in DEV\n'),
+    '-- CarPlay Wi-Fi band (patchd)\n(none)\n-- P2P interfaces in DEV\n(none)\n-- 802.1X and DHCP lines for P2P interfaces (the last 60)\n(none)\n');
+console.log('ok   no band file, no P2P interface, no kernel line: each "(none)"');
+
+/* The evidence logs_extra.js adds, from a stand-in unit (WOC_LOGS_ROOT) whose
+ * files hold fake secrets: a GitHub token, a Wi-Fi passphrase, a private
+ * key, a VIN and its short form, and a position. collect-logs.sh runs from
+ * a copy of the installed folder (the script beside the patch tools). Not
+ * root: the root-only part comes from the firewall unit's snapshot; as root
+ * it takes it itself. Either way the archive holds the patch records, the
+ * aapd recovery's state, the coding's variant, the aapd status, the deploy
+ * tool's versions and state, the restart records, recmgr's crash table and
+ * the list of kept core dumps, and none of the secrets. */
+var SECRETS = ['ghp_FAKEtoken0123456789abcdefghijklmnop', 'hunter2-wifi-passphrase', 'BEGIN PRIVATE KEY', 'WBA8E9C50GK123456',
+    'GK12345', '48.137154', '11.576124', 'CORE-DUMP-BYTES'];
+var VINS = ['WBA8E9C50GK123456', 'GK12345'];
+mk('usr/bin/carplay.woc-patch.json', '{"patched":true,"proven":true,"trial":false,"ino":5,"size":3484912,"mtime":1794170822000}\n');
+mk('usr/bin/aapd.woc-patch.json', '{"patched":false,"proven":true,"ino":6,"size":7367952,"mtime":1794170823000}\n');
+/* boot recovery's state with its log, and the services' last shutdown marks */
+mk('var/opt/waze-on-cluster/boot-recovery.json', '{"fails":0,"unknown":1,"arm":null,"prev":null,"starts":null,"ended":null,' +
+    '"log":["2026-11-26T06:00:00.000Z boot b2 up 9 s: carplay: boot b1 no shutdown mark, off 600 min after last seen; healthy: failed 0 -> 0, no record 0 -> 0"]}\n');
+mk('var/opt/waze-on-cluster/shutdown', 'b1 running ran up 900\n');
+mk('var/opt/waze-on-cluster/shutdown-aapd', 'b1 stopped up 900\n');
+mk('var/opt/waze-on-cluster/aa-boot-recovery.json', '{"fails":1,"unknown":0,"arm":null,"prev":"b1","starts":null,"ended":null}\n');
+/* the coding image with a VIN in it, and the cluster the firmware's
+ * provider publishes for its KI_KOMBI_VARIANT 7 */
+var coding = Buffer.alloc(0x1030);
+coding[0x28] = 0x09;
+coding[0x2c + 0x75a] = 7 << 1;
+coding.write('WBA8E9C50GK123456', 0x100);
+mk('dev/shm/rawcodingdata', coding);
+mk('run/variant/kombi/high_4_1', '');
+/* the deploy tool: its version, the tools, state.json with what must stay */
+fs.mkdirSync(path.join(U, 'var/opt/mgu-deploy/versions/0.8.9'), { recursive: true });
+fs.symlinkSync('versions/0.8.9', path.join(U, 'var/opt/mgu-deploy/current'));
+['waze-on-cluster@0.9.7', 'cluster-render@0.4.3'].forEach(function (t) {
+    var id = t.split('@')[0], v = t.split('@')[1];
+    mk('var/opt/' + id + '/versions/' + v + '/component.json', JSON.stringify({ id: id, kind: 'tool', version: v, token: 'ghp_FAKEtoken0123456789abcdefghijklmnop' }));
+    fs.symlinkSync('versions/' + v, path.join(U, 'var/opt', id, 'current'));
+});
+mk('var/opt/mgu-deploy/state.json', JSON.stringify({
+    tools: { 'waze-on-cluster': { version: '0.9.7', firmware: 'S18A-23-07-550', token: 'ghp_FAKEtoken0123456789abcdefghijklmnop' } },
+    apps: { robertn_store: { uid: 12001, version: '1.4.0', passphrase: 'hunter2-wifi-passphrase' } },
+    pending_reboot: [{ id: 'waze-on-cluster', reason: 'new units', boot: 'boot-now' }, { id: 'cluster-render', reason: 'done', boot: 'boot-old' }],
+    lastBounceAt: 1794170000,
+    vin: 'WBA8E9C50GK123456', position: { lat: 48.137154, lon: 11.576124 }, data_stash: { a: [{ path: '/var/opt/x' }] } }));
+mk('var/opt/mgu-deploy/config.json', '{"token":"ghp_FAKEtoken0123456789abcdefghijklmnop"}\n');
+mk('var/opt/mgu-updater/credentials/token-0a1b2c3d', 'ghp_FAKEtoken0123456789abcdefghijklmnop\n');
+mk('var/opt/mgu-updater/sources.json', '{"wifi":{"psk":"hunter2-wifi-passphrase"},"key":"-----BEGIN PRIVATE KEY-----"}\n');
+/* BMW's records: restart records, recmgr's database, kept core dumps */
+mk('var/opt/public/sin/recmgr/restartInfo.xml', '<RestartInfo><name>carplay</name><crashID>WBA8E9C50GK123456-carplay</crashID>' +
+    '<vin7>GK12345</vin7><resets>3</resets></RestartInfo>\n');
+mk('var/opt/public/sin/crashhandler/restartInfo.xml', '<RestartInfo>' + 'x'.repeat(200000) + '</RestartInfo>\n');
+var DB = mk('var/opt/public/sin/recmgr/recmgr_stats.db', 'SQLite format 3\0');
+fs.utimesSync(DB, 1794298365, 1794298365);
+/* restart records the boot step kept */
+mk('var/opt/waze-on-cluster/restart-records/1-boot-old-recmgr.xml', '<RestartInfo><crashID>WBA8E9C50GK123456</crashID></RestartInfo>\n');
+mk('var/opt/waze-on-cluster/restart-records/1-boot-old-crashhandler.xml', '<RestartInfo><name>carplay</name></RestartInfo>\n');
+mk('boot_id', 'boot-now\n');
+mk('var/opt/public/sin/crashhandler/coredumps/20261108204714_000_carplay/core.gz', 'CORE-DUMP-BYTES');
+mk('var/opt/public/sin/crashhandler/coredumps/20261108204714_000_carplay/context_WBA8E9C50GK123456.txt', 'CORE-DUMP-BYTES');
+mk('var/opt/public/sin/dlt-cdh/core.1794170822.carplay.4222.gz', 'CORE-DUMP-BYTES');
+for (i = 0; i < 130; i++) mk('var/opt/kerneldump/dump-' + i, 'CORE-DUMP-BYTES');
+/* the crash handler's records of aapd's crashes, the newest 3 of 4 kept */
+function aapdContext(t, pid) {
+    return 'ProcName:aapd\nThreadName:aapd\nPID:' + pid + '\nsignal:6\n\n' +
+        '==== Dumping file </proc/' + pid + '/cmdline> ====\n/usr/bin/aapd\n\n' +
+        '==== Dumping file </proc/' + pid + '/stack> ====\n[<0>] do_exit+0x74/0x468\n\n' +
+        '==== Dumping file </proc/' + pid + '/environ> ====\nSECRET_ENV=WBA8E9C50GK123456\n\n' +
+        '==== Dumping file </proc/' + pid + '/maps> ====\n555555554000-555555c31000 r-xp 00000000 00:46 578286 /usr/bin/aapd\n' +
+        '555555e5a000-555555e5b000 rw-p 00706000 00:46 578286 /usr/bin/aapd\n\n' +
+        '==== Listing directory </proc/' + pid + '/fd> ====\n0 -> /dev/null\n===========================\n\n' +
+        '==== Dumping file </proc/' + pid + '/smaps> ====\nRss: 4 kB\n\n' +
+        '==== Crash ID ====\n7F86D72813C6DB0D\n\n==== Summary ====\nCrash in "aapd", thread="aapd", pid=' + pid + ', sigid=6, RIP=0x7ffff78cea40\n';
+}
+[[1794170000, 11], [1794170100, 12], [1794170200, 13], [1794170300, 14]].forEach(function (c) {
+    mk('var/opt/public/sin/dlt-cdh/context.' + c[0] + '.aapd.' + c[1] + '.txt', aapdContext(c[0], c[1]));
+});
+/* sqlite3: records its arguments; rows as the firmware's would print them */
+var SQL_ARGS = path.join(dir, 'sqlite-args');
+fs.writeFileSync(path.join(bin, 'sqlite3'), '#!/bin/sh\nprintf "%s\\n" "$@" > ' + SQL_ARGS + '\n' +
+    'printf "CrashKey|Timestamp|Name|CrashID|LC\\n2|2026-11-05 06:53:00|carplay|WBA8E9C50GK123456-7|41\\n1|2026-11-05 06:51:00|carplay|c1|40\\n"\n', { mode: 0o755 });
+
+var asRoot = process.getuid && process.getuid() === 0;
+if (!asRoot) {
+    fs.mkdirSync(SNAP);
+    cp.execFileSync(process.execPath, [path.join(CUR, 'logs_extra.js'), 'snapshot', SNAP], { env: XENV });
+    /* the provider's folder is root's: the logs service's user reads the
+     * snapshot's coding.txt */
+    fs.chmodSync(path.join(U, 'run/variant/kombi'), 0);
+}
+var out = path.join(dir, 'out-extra');
+fs.mkdirSync(out);
+var archive = cp.execFileSync('sh', [path.join(CUR, 'collect-logs.sh'), '-o', out], { env: XENV, encoding: 'utf8' }).trim();
+cp.execFileSync('tar', ['-xzf', archive, '-C', out]);
+var A = path.join(out, path.basename(archive).replace(/\.tar\.gz$/, ''));
+function get(n) { return fs.readFileSync(path.join(A, n), 'utf8'); }
+
+assert.strictEqual(get('patch-record-carplay.json'), fs.readFileSync(path.join(U, 'usr/bin/carplay.woc-patch.json'), 'utf8'));
+assert.strictEqual(get('patch-record-aapd.json'), fs.readFileSync(path.join(U, 'usr/bin/aapd.woc-patch.json'), 'utf8'));
+['boot-recovery.json', 'boot-recovery-shutdown', 'boot-recovery-shutdown-aapd'].forEach(function (n, i) {
+    assert.strictEqual(get(n), fs.readFileSync(path.join(U, 'var/opt/waze-on-cluster', ['boot-recovery.json', 'shutdown', 'shutdown-aapd'][i]), 'utf8'), n);
+});
+assert.strictEqual(get('aa-boot-recovery.json'), fs.readFileSync(path.join(U, 'var/opt/waze-on-cluster/aa-boot-recovery.json'), 'utf8'));
+assert.strictEqual(get('coding.txt'), 'kombi high_4_1\n');
+assert(get('aapd-status.txt').indexOf('target:          ' + AAPD + '\n') === 0 && /^coding: +kombi high_4_1$/m.test(get('aapd-status.txt')), get('aapd-status.txt'));
+assert(/^file: +.*\/usr\/bin\/aapd$|^error: /m.test(get('aapd-probe.txt')), get('aapd-probe.txt'));
+assert.strictEqual(get('deploy.txt'), 'mgu-deploy 0.8.9\ntools installed (/var/opt/<id>/current):\n  tool cluster-render 0.4.3\n' +
+    '  tool waze-on-cluster 0.9.7\nstate.json:\n  tool waze-on-cluster 0.9.7 firmware S18A-23-07-550\n  app robertn_store 1.4.0\n' +
+    '  pending restart: waze-on-cluster - new units\n  last bounce: 2026-11-08T20:33:20Z\n');
+assert.strictEqual(get('restartInfo-recmgr.xml'), '<RestartInfo><name>carplay</name><crashID><VIN>-carplay</crashID>' +
+    '<vin7><VIN></vin7><resets>3</resets></RestartInfo>\n');
+var big = fs.statSync(path.join(A, 'restartInfo-crashhandler.xml')).size;
+assert(big <= 64 * 1024, 'capped: ' + big);
+assert.strictEqual(get('restartInfo-crashhandler.xml').match(/\(cut at/g).length, 1, 'one note for the cut');
+assert(/^<RestartInfo>x+\n\.\.\. \(cut at 65472 bytes\)\n$/.test(get('restartInfo-crashhandler.xml')));
+assert.strictEqual(get('restart-record-1-boot-old-recmgr.xml'), '<RestartInfo><crashID><VIN></crashID></RestartInfo>\n');
+assert.strictEqual(get('restart-record-1-boot-old-crashhandler.xml'), '<RestartInfo><name>carplay</name></RestartInfo>\n');
+assert.strictEqual(get('recmgr-crashes.txt'), '-- /var/opt/public/sin/recmgr/recmgr_stats.db, modified 2026-11-10T08:12:45Z\n' +
+    '-- Crash, newest first (at most 200)\n' +
+    'CrashKey|Timestamp|Name|CrashID|LC\n2|2026-11-05 06:53:00|carplay|<VIN>-7|41\n1|2026-11-05 06:51:00|carplay|c1|40\n');
+var sqlArgs = fs.readFileSync(SQL_ARGS, 'utf8').split('\n');
+assert.strictEqual(sqlArgs[1], 'file:' + path.join(U, 'var/opt/public/sin/recmgr/recmgr_stats.db') + '?mode=ro', 'opened read-only');
+assert(/^SELECT /.test(sqlArgs[2]) && !/UserID/.test(sqlArgs[2]) && /LIMIT 200;$/.test(sqlArgs[2]), sqlArgs[2]);
+var dumps = get('core-dumps.txt').split('\n');
+assert(dumps.indexOf('-- /var/opt/public/sin/crashhandler/coredumps') >= 0 && dumps.indexOf('-- /var/opt/public/sin/dlt-cdh') >= 0);
+assert(dumps.some(function (l) { return /Z  20261108204714_000_carplay\/context_<VIN>\.txt$/.test(l); }), 'two levels, the VIN in a name hidden');
+assert(dumps.some(function (l) { return /Z  core\.1794170822\.carplay\.4222\.gz$/.test(l); }));
+assert(dumps.indexOf('-- /var/opt/kerneldump (the newest 100 of 130)') >= 0, 'at most 100 a folder');
+assert.strictEqual(dumps.filter(function (l) { return / {2}dump-\d+$/.test(l); }).length, 100);
+var ac = get('aapd-crashes.txt');
+assert(/^-- the newest 3 of 4\n-- context\.1794170300\.aapd\.14\.txt \(2026-11-08T20:38:20Z\)\nProcName:aapd\n/.test(ac), ac);
+assert(ac.indexOf('aapd.11.txt') < 0 && /signal:6/.test(ac) && /do_exit/.test(ac) && / r-xp .*\/usr\/bin\/aapd/.test(ac) &&
+    /==== Summary ====\nCrash in "aapd".*RIP=0x7ffff78cea40/.test(ac) && /7F86D72813C6DB0D/.test(ac), ac);
+assert(ac.indexOf('SECRET_ENV') < 0 && ac.indexOf(' rw-p ') < 0 && ac.indexOf('/dev/null') < 0 && ac.indexOf('Rss:') < 0 && ac.indexOf('cmdline') < 0, ac);
+/* a VIN across the cap is scrubbed whole before the cut */
+var edge = path.join(dir, 'edge');
+fs.mkdirSync(edge);
+mk('var/opt/public/sin/crashhandler/restartInfo.xml', 'y'.repeat(65472 - 8) + ' WBA8E9C50GK123456 ' + 'y'.repeat(300));
+cp.execFileSync(process.execPath, [path.join(CUR, 'logs_extra.js'), 'snapshot', edge], { env: XENV });
+var cut = fs.readFileSync(path.join(edge, 'restartInfo-crashhandler.xml'), 'utf8');
+assert(cut.indexOf('WBA8E9') < 0 && / <VIN/.test(cut) && /\(cut at 65472 bytes\)\n$/.test(cut), cut.slice(-120));
+/* a source past what is read that scrubbing shrinks under the cap still says it was cut */
+mk('var/opt/public/sin/crashhandler/restartInfo.xml', new Array(5000).join('WBA8E9C50GK123456 '));
+var edge2 = path.join(dir, 'edge2');
+fs.mkdirSync(edge2);
+cp.execFileSync(process.execPath, [path.join(CUR, 'logs_extra.js'), 'snapshot', edge2], { env: XENV });
+var shrunk = fs.readFileSync(path.join(edge2, 'restartInfo-crashhandler.xml'), 'utf8');
+assert(shrunk.length < 30000 && shrunk.indexOf('WBA') < 0 && /\n\.\.\. \(cut at \d+ bytes\)\n$/.test(shrunk), shrunk.slice(-80));
+var everything = fs.readdirSync(A).map(get).join('\n');
+SECRETS.forEach(function (x) { assert(everything.indexOf(x) < 0, 'the archive holds ' + x); });
+if (!asRoot) fs.chmodSync(path.join(U, 'run/variant/kombi'), 0o755);
+console.log('ok   the archive adds the patch records, aapd recovery, coding, aapd status, deploy state, restart records, ' +
+    'recmgr crashes, aapd\'s crash records and core-dump names (' + (asRoot ? 'as root' : 'from the snapshot') + '), capped, no secret or VIN');
+
+/* As the logs service's user, who cannot read /run/variant/kombi: the
+ * cluster comes from the root snapshot's coding.txt, in the archive and in
+ * the aapd status's coding line, the same line whatever it says; never from
+ * the folder (WOC_KOMBI, here one naming another cluster that only root
+ * reads). A snapshot without it: unreadable, none in the archive. */
+(function () {
+    var ib = path.join(dir, 'bin-as-user'), hidden = path.join(dir, 'kombi-root-only');
+    fs.mkdirSync(ib);
+    fs.writeFileSync(path.join(ib, 'id'), '#!/bin/sh\necho 1000\n', { mode: 0o755 });
+    fs.mkdirSync(hidden);
+    fs.writeFileSync(path.join(hidden, 'ic_box_high'), '');
+    fs.chmodSync(hidden, 0);
+    function archive(snap, focused) {
+        var out = fs.mkdtempSync(path.join(dir, 'out-as-user-'));
+        var env = Object.assign({}, XENV, { PATH: ib + ':' + XENV.PATH, WOC_LOGS_SNAPSHOT: snap, WOC_KOMBI: hidden });
+        var a = cp.execFileSync('sh', [SCRIPT, '-o', out], { env: focused ? filterEnv(env, 'status') : env, encoding: 'utf8' }).trim();
+        cp.execFileSync('tar', ['-xzf', a, '-C', out]);
+        var d = path.join(out, path.basename(a).replace(/\.tar\.gz$/, ''));
+        return function (n) { try { return fs.readFileSync(path.join(d, n), 'utf8'); } catch (e) { return null; } };
+    }
+    function codingLine(text) { var m = /^coding: +(.*)$/m.exec(text || ''); return m ? m[1] : null; }
+    var snap = path.join(dir, 'snapshot-as-user');
+    fs.mkdirSync(snap);
+    ['kombi high_4_1', 'kombi nicht_aktiv', 'kombi unexpected (the folder holds ["high_4_1","high_4_1.tmp"])',
+     'unreadable (/run/variant/kombi holds nothing)', 'unreadable (/run/variant/kombi unreadable)'].forEach(function (line, i) {
+        fs.writeFileSync(path.join(snap, 'coding.txt'), line + '\n');
+        var g = archive(snap, i > 0);
+        assert.strictEqual(g('coding.txt'), line + '\n');
+        assert.strictEqual(codingLine(g('aapd-status.txt')), line, g('aapd-status.txt'));
+    });
+    fs.unlinkSync(path.join(snap, 'coding.txt'));
+    var g = archive(snap);
+    assert.strictEqual(g('coding.txt'), null);
+    assert.strictEqual(codingLine(g('aapd-status.txt')), 'unreadable (' + path.join(snap, 'coding.txt') + ' unreadable)', g('aapd-status.txt'));
+    fs.chmodSync(hidden, 0o755);
+    console.log('ok   as the logs service\'s user: the cluster from the root snapshot, the aapd status\'s coding line the same whatever it says; without it, unreadable');
+})();
+
+/* sqlite3 that hangs is killed at 2 s; a missing database or folder is left out */
+fs.writeFileSync(path.join(bin, 'sqlite3'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+var snap2 = path.join(dir, 'snap2');
+fs.mkdirSync(snap2);
+var t0 = Date.now();
+cp.execFileSync(process.execPath, [path.join(CUR, 'logs_extra.js'), 'snapshot', snap2], { env: XENV });
+assert(Date.now() - t0 < 6000, 'bounded: ' + (Date.now() - t0) + ' ms');
+assert(/\(sqlite3 killed after 2000 ms\)\n$/.test(fs.readFileSync(path.join(snap2, 'recmgr-crashes.txt'), 'utf8')));
+cp.execFileSync('rm', ['-rf', path.join(U, 'var/opt/public/sin/recmgr'), path.join(U, 'var/opt/kerneldump')]);
+var snap3 = path.join(dir, 'snap3');
+fs.mkdirSync(snap3);
+cp.execFileSync(process.execPath, [path.join(CUR, 'logs_extra.js'), 'snapshot', snap3], { env: XENV });
+assert.deepStrictEqual(fs.readdirSync(snap3).sort(), ['aapd-crashes.txt', 'coding.txt', 'core-dumps.txt', 'restartInfo-crashhandler.xml']);
+assert(fs.readFileSync(path.join(snap3, 'core-dumps.txt'), 'utf8').indexOf('kerneldump') < 0);
+console.log('ok   a hung sqlite3 is killed at 2 s; what is absent is left out');
+
+
+/* ---- scrubbing, from identifiers shaped as the car logs them -------------- */
+var lx = require(path.join(CUR, 'logs_extra.js'));
+(function () {
+    var sc = new lx.Scrubber(Buffer.from('test-key'));
+    var VIN = 'WBA5R1C50KAB12345';
+    sc.learn('<crashID>' + VIN + '-carplay</crashID>');
+    var IDS = {
+        vin: VIN, vin7: 'AB12345', vinInName: 'context_' + VIN + 'x.txt', vin7Glued: 'reportAB12345.bin',
+        macMasked: 'HostMlme Auth received from c6:XX:XX:XX:69:22', macGlued: 'Send Flow Create Req flow ID 40 for peer 4e:56:8d:d6:ba:f4ffffb5 prio 7',
+        macAfterWord: 'connecting with46:4e:d0:11:e1:11 ssid "Alex Home WiFi", len (14)', macDash: 'peer 4E-56-8D-D6-BA-F5 joined',
+        ssidJson: '{"ssid":"Cafe Guest 5G","band":"5"}', ssidPlain: 'network name=MyHotspot',
+        ip4: 'OUT=vlan77 SRC=160.48.199.99 DST=18.197.20.31 LEN=71', ip4Phone: 'tether gateway 203.0.113.77 up',
+        ip6: 'SRC=fe80:0000:0000:0000:4c56:8dff:fed6:baf4 DST=ff02:0000:0000:0000:0000:0000:0000:0016', ip6Short: 'peer 2001:db8::1c up',
+        phone1: 'device name: Alex\'s iPhone 15', phone2: 'Connected to Maria’s Galaxy S23 over Wi-Fi', phone3: '{"deviceName":"Pixel of Sam"}',
+        phone4: 'iPhone de Pierre joined', token: 'ghp_FAKEtoken0123456789abcdefghijklmnop', jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIzNDU2',
+        secret: 'psk=correct-horse-battery', bearer: 'Authorization: Bearer abcDEF123456ghiJKL', b64: 'key blob Zm9vYmFyQmF6UXV4MTIzNDU2Nzg5MGFiY2RlZg9Kx',
+    };
+    var KEEP = {
+        sha: 'sha256:    035c35a40fae0af00ef4bd5ff69d3ce7ff00202d6ad99d770d8b6f1fdc8bed05', build: 'build-id:  5de62156575d737391ea42254e778a97dbbb51f8',
+        fw: 'Firmware: wl0: Oct 25 2019 02:27:16 version 9.40.94.25 (r709529 CY)', internal: 'SRC=172.16.222.97 DST=224.0.0.22 via 160.48.199.96 127.0.0.1 10.0.0.2',
+        time: '2026-11-13T18:28:13.181577Z 06:53:00.000000', pcpu: 'pcpu-alloc: s138344 r8192 d30704 u262144',
+        p2p: 'wlan_bridge: port 2(p2p-wlan0-0) entered forwarding state', name: 'AVB_MGU_CarPlay_Kombi exe="/usr/bin/MGU_HmiProxy_Swc123_ServiceRunnerMain.out"',
+        oid: 'PKCS7: Unknown OID: [159] 0.9.2342.19200300.100.1.25', cpp: 'ramses::RamshCommand std::string 0x7f00aa',
+    };
+    var all = Object.keys(IDS).map(function (k) { return IDS[k]; }).concat(Object.keys(KEEP).map(function (k) { return KEEP[k]; })).join('\n');
+    var out = sc.text(all);
+    [VIN, 'AB12345', 'c6:XX:XX:XX:69:22', '4e:56:8d:d6:ba:f4', '46:4e:d0:11:e1:11', '4E-56-8D-D6-BA-F5', 'Alex Home WiFi', 'Cafe Guest 5G', 'MyHotspot',
+        '18.197.20.31', '203.0.113.77', 'fe80:0000', '4c56:8dff', '2001:db8::1c', 'Alex', 'Maria', 'Sam', 'Pierre', 'ghp_FAKE', 'eyJhbGci',
+        'correct-horse', 'abcDEF123456', 'Zm9vYmFy'].forEach(function (x) { assert(out.indexOf(x) < 0, 'scrubbed: ' + x + '\n' + out); });
+    Object.keys(KEEP).forEach(function (k) { assert(out.indexOf(KEEP[k]) >= 0, 'kept: ' + KEEP[k] + '\n' + out); });
+    assert(out.indexOf('ff02:0000:0000:0000:0000:0000:0000:0016') >= 0, 'multicast kept');
+    /* the same address, the same tag; another key, another tag */
+    var a = sc.text('peer 4e:56:8d:d6:ba:f4 left; peer 4E:56:8D:D6:BA:F4 back'), tags = a.match(/<MAC-[0-9a-f]{6}>/g);
+    assert(tags.length === 2 && tags[0] === tags[1], a);
+    assert.notStrictEqual(new lx.Scrubber().text('4e:56:8d:d6:ba:f4'), tags[0], 'a tag of this archive only');
+    console.log('ok   scrub: VINs (and the one found, wherever it stands), MACs, public IPs, network and device names, keys, tokens; ' +
+        'hashes, firmware versions, the car\'s own addresses, times and names kept');
+
+    /* addresses after words ending in "v", IPv6 after a colon, IPv4 in IPv6;
+     * quoted secrets with spaces; USB serial numbers */
+    var more = sc.text('nameserver 203.0.113.78\nDNS server: 198.51.100.7\ndev 203.0.113.9 up\naddr:2001:db8::1\n::ffff:203.0.113.79\n' +
+        'passphrase="correct horse battery"\npsk=\'abc def\'\npassword="cut off mid-value\nusb 1-3: SerialNumber: 00008030001234560E12802E\n' +
+        'kept: v9.40.94.25 version 9.40.94.26 ver=9.40.94.27');
+    ['203.0.113.78', '198.51.100.7', '203.0.113.9', '2001:db8::1', '0.113.79', 'horse', 'abc def', 'mid-value', '00008030001234560E12802E'].forEach(function (x) {
+        assert(more.indexOf(x) < 0, 'scrubbed: ' + x + '\n' + more);
+    });
+    assert(/kept: v9\.40\.94\.25 version 9\.40\.94\.26 ver=9\.40\.94\.27$/.test(more), more);
+    /* JSON: each string on its own, so escaped quotes hide nothing; still JSON */
+    var j = sc.json(JSON.stringify({ ev: 'logs', ssid: 'Plain Net', access_token: 'Opaque Value 1', carplay: [{ msg: 'DLT cfg {"ssid":"Cafe Guest 5G","psk":"hunter22 x"} ' +
+        '{"deviceName":"Robert Phone"} with Alex\'s iPhone and Pixel of Sam' }], patchd: ['[t] peer 4e:56:8d:d6:ba:f4'] }, null, 1));
+    var parsed = JSON.parse(j);
+    ['Plain Net', 'Opaque Value', 'Cafe Guest', 'hunter22', 'Robert Phone', 'Alex', 'Sam', '4e:56:8d'].forEach(function (x) { assert(j.indexOf(x) < 0, 'scrubbed: ' + x + '\n' + j); });
+    assert(parsed.ssid === '<SSID>' && parsed.ev === 'logs' && /<DEVICE>/.test(parsed.carplay[0].msg), j);
+    assert.strictEqual(sc.json('not json'), null);
+    /* a long line without a break: scrubbed in linear time */
+    var t0 = Date.now();
+    sc.text('x'.repeat(200000) + ' ' + 'y,'.repeat(100000));
+    assert(Date.now() - t0 < 2000, 'a 400 KB line in ' + (Date.now() - t0) + ' ms');
+    console.log('ok   scrub: addresses after any word, IPv6 after a colon, quoted secrets, USB serials; JSON string by string; linear time');
+})();
+
+/* incidents.txt: the tools' INCIDENT lines, the boots and the export, oldest first */
+(function () {
+    var d = path.join(dir, 'incidents');
+    fs.mkdirSync(d);
+    fs.writeFileSync(path.join(d, 'cluster-render.log'), '2026-11-14 21:04:38.551 I dcsm: heartbeat\n2026-11-14 21:05:00.100 W INCIDENT map lost: slot unmapped\n');
+    fs.writeFileSync(path.join(d, 'cluster-render.log.1'), '2026-11-14 18:00:00.000 W INCIDENT map lost: render restarted\n');
+    fs.writeFileSync(path.join(d, 'waze-on-cluster.log'), '2026-11-14 21:04:59.900 W INCIDENT no frames for 5 s\nno time INCIDENT odd\n');
+    fs.writeFileSync(path.join(d, 'kept-journal.log.1'), '2026-11-14T17:50:10.000000Z waze-on-cluster-journal.service node[900]: journal-keep: boot 0a1b2c3d, up 10 s\n' +
+        '2026-11-14T19:00:00.000000Z waze-on-cluster-journal.service node[901]: journal-keep: boot 0a1b2c3d, up 4210 s\n');
+    fs.writeFileSync(path.join(d, 'kept-journal.log'), '2026-11-14T20:59:12.500000Z waze-on-cluster-journal.service node[700]: journal-keep: boot 99ffee00, up 12 s\n');
+    fs.writeFileSync(path.join(d, 'kept-journal-20261114T160000Z-shutdown.log'), '2026-11-14T16:00:00.000000Z journal-keep: boot 5e5e5e5e, up 600 s\n' +
+        '2026-11-14T16:00:00.000000Z journal-keep: kept for shutdown: 1 of the last 1 lines; 0 repeated lines (0 KiB) and 0 older lines left out\n');
+    fs.writeFileSync(path.join(d, 'other.log'), '2026-11-14 20:00:00.000 W INCIDENT not a tool log\n');
+    var t = lx.incidentsText(d, Date.UTC(2026, 10, 14, 21, 10));
+    assert.strictEqual(t, '-- INCIDENT lines of cluster-render.log* and waze-on-cluster.log*, the boots the kept journal saw and this export; ' +
+        'oldest first, UTC (~: no time)\n' +
+        '2026-11-14 15:50:00.000 -- boot 5e5e5e5e\n2026-11-14 17:49:50.000 -- boot 0a1b2c3d\n2026-11-14 18:00:00.000 cluster-render: W INCIDENT map lost: render restarted\n' +
+        '2026-11-14 20:59:00.500 -- boot 99ffee00\n2026-11-14 21:04:59.900 waze-on-cluster: W INCIDENT no frames for 5 s\n' +
+        '2026-11-14 21:05:00.100 cluster-render: W INCIDENT map lost: slot unmapped\n~ waze-on-cluster: no time INCIDENT odd\n' +
+        '2026-11-14 21:10:00.000 -- this export\n', t);
+    console.log('ok   incidents.txt: the tools\' INCIDENT lines, each boot once, the export, oldest first');
+})();
+
+/* The whole export from a stand-in unit: the tools' logs and the kept
+ * journal holding identifiers, patchd answering on its logs socket; every
+ * file of the archive scrubbed, patchd-logs.json and incidents.txt in it. */
+function wholeExport() {
+    var R = path.join(dir, 'root2');
+    function put(rel, text) { var f = path.join(R, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); }
+    var IDS = ['WBA5R1C50KAB12345', 'AB12345', '4e:56:8d:d6:ba:f4', 'Alex Home WiFi', '203.0.113.77', 'Alex\'s iPhone', 'ghp_FAKEtoken0123456789abcdefghijklmnop'];
+    put('var/opt/cluster-render/log/cluster-render.log', '2026-11-14 21:05:00.100 W INCIDENT map lost for WBA5R1C50KAB12345\n');
+    put('var/opt/waze-on-cluster/log/waze-on-cluster.log', '2026-11-14 21:04:59.900 W INCIDENT peer 4e:56:8d:d6:ba:f4 gone\n');
+    put('run/waze-on-cluster-journal/journal.log', '2026-11-14T20:59:12.500000Z waze-on-cluster-journal.service node[700]: journal-keep: boot 99ffee00, up 12 s\n' +
+        '2026-11-14T21:00:00.000000Z kernel: connecting with4e:56:8d:d6:ba:f4 ssid "Alex Home WiFi", len (14)\n' +
+        '2026-11-14T21:00:01.000000Z carplay.service carplay[812]: device name: Alex\'s iPhone\n');
+    put('run/waze-on-cluster-journal/journal.log.1', '2026-11-14T20:00:00.000000Z recmgr.service recmgr[600]: AB12345 restart, gw 203.0.113.77\n');
+    put('run/waze-on-cluster-journal/samples.log', '2026-11-14T21:00:02.000Z dt=1000 took=300 rtp=188416/140/30 max=14234 wait=3 lost=0 bad=0 drop=0 ' +
+        'net=p2p-wfd0-0:215040/12288 cpu=carplay/812:142.0/0.8[815:31.0/0.2] aapd/-\n');
+    put('run/waze-on-cluster-journal/samples.log.1', '2026-11-14T21:00:01.000Z # session carplay: p2p-wfd0-0 (3 sockets)\n');
+    /* kept on /var/opt at an earlier boot's shutdown; a write a power cut
+     * left as a temporary file, and an older version's rolling file, not
+     * taken */
+    put('var/opt/waze-on-cluster/journal/journal-20261114T195000Z-shutdown.log', '2026-11-14T19:50:00.000000Z journal-keep: boot 5e5e5e5e, up 600 s\n' +
+        '2026-11-14T19:50:00.000000Z journal-keep: kept for shutdown: 1 of the last 1 lines; 0 repeated lines (0 KiB) and 0 older lines left out\n' +
+        '2026-11-14T19:49:59.000000Z aapd.service aapd[812]: phone Alex\'s iPhone gone\n');
+    put('var/opt/waze-on-cluster/journal/.journal-20261114T195500Z-crash.99.tmp', 'half\n');
+    put('var/opt/waze-on-cluster/journal/journal.log', 'old\n');
+    put('var/opt/waze-on-cluster/waze-on-cluster.local.conf', 'token = ghp_FAKEtoken0123456789abcdefghijklmnop\n');
+    /* the car's VIN known from the coding image only, its last 7 glued to a name in a log */
+    var codingImage = Buffer.alloc(0x1030);
+    codingImage.write('WBS3R9C51LCD67890', 0x100);
+    put('dev/shm/rawcodingdata', codingImage);
+    put('proc/loadavg', '10.00 11.00 12.00 3/900 5000\n');
+    put('proc/meminfo', 'MemTotal:        7900000 kB\nMemAvailable:     831488 kB\nBuffers:  1 kB\nSwapFree:   5 kB\n');
+    put('var/opt/mgu-deploy/state.json', JSON.stringify({ apps: { my_app: { uid: 12210, version: '1.0.0' } } }));
+    function proc(pid, name, uid, unit, cmd, rss) {
+        put('proc/' + pid + '/stat', pid + ' (' + name + ') S 1 1 1 0 -1 0 0 0 0 0 100 0 0 0 20 0 7 0 100 1000 ' + rss + ' 1 1\n');
+        put('proc/' + pid + '/status', 'Uid:\t' + uid + '\t0\t0\t0\nVmSwap:\t    2048 kB\n');
+        put('proc/' + pid + '/cgroup', '1:name=systemd:' + unit + '\n');
+        put('proc/' + pid + '/cmdline', cmd);
+    }
+    proc(300, 'node', 12210, '/oap.slice/oapcontroller.service', '/usr/bin/node\0app.js\0--token=ghp_FAKEtoken0123456789abcdefghijklmnop\0', 25600);
+    proc(301, 'natp', 0, '/standard.slice/natp.service', '/usr/bin/natp\0', 51200);
+    proc(302, 'kworker/0:1', 0, '/', '', 0);
+    put('var/opt/cluster-render/log/cluster-render.log.1', '2026-11-14 20:00:00.000 I upload reportCD67890.bin done\n');
+    IDS.push('CD67890');
+    var sock = path.join(dir, 'p.sock'), server = path.join(dir, 'fake-patchd.js');
+    fs.writeFileSync(server, "var net = require('net'), mode = process.argv[3];\n" +
+        "net.createServer(function (c) { c.on('data', function () { if (mode === 'hang') return; c.end(JSON.stringify({ ev: 'logs', now: 1, " +
+        "carplay: [{ t: 1, msg: 'DLT CarPlay session with Alex\\'s iPhone (4e:56:8d:d6:ba:f4)', marker: true }], markers: [], avb: [], " +
+        "dlt: { state: 'receiving' }, patchd: ['[t] vin WBA5R1C50KAB12345'] }) + '\\n'); }); }).listen(process.argv[2]);\n");
+    function serve(mode) {
+        try { fs.unlinkSync(sock); } catch (e) { /* none */ }
+        var p = cp.spawn(process.execPath, [server, sock, mode], { stdio: 'ignore' });
+        var t0 = Date.now();
+        while (!fs.existsSync(sock) && Date.now() - t0 < 5000) cp.execFileSync('sleep', ['0.05']);
+        return p;
+    }
+    function run(extra) {
+        var out = path.join(dir, 'out-' + Date.now() + Math.random().toString(16).slice(2));
+        fs.mkdirSync(out);
+        var t0 = Date.now();
+        var archive = cp.execFileSync('sh', [SCRIPT, '-o', out], { env: Object.assign({}, ENV, { WOC_LOGS_ROOT: R,
+            WOC_LOGS_SNAPSHOT: path.join(dir, 'no-snapshot'), WOC_PATCH_LOGS_SOCK: sock }, extra || {}), encoding: 'utf8' }).trim();
+        var ms = Date.now() - t0;
+        cp.execFileSync('tar', ['-xzf', archive, '-C', out]);
+        var A = path.join(out, path.basename(archive).replace(/\.tar\.gz$/, ''));
+        var files = {};
+        fs.readdirSync(A).forEach(function (n) { files[n] = fs.readFileSync(path.join(A, n), 'utf8'); });
+        return { files: files, ms: ms };
+    }
+    var srv = serve('answer'), r;
+    try { r = run(); } finally { srv.kill(); }
+    var f = r.files;
+    ['cluster-render.log', 'waze-on-cluster.log', 'kept-journal.log', 'kept-journal.log.1', 'kept-journal-20261114T195000Z-shutdown.log',
+        'samples.log', 'samples.log.1', 'processes.txt',
+        'waze-on-cluster.local.conf', 'patchd-logs.json', 'incidents.txt', 'wifi.txt', 'time.txt'].forEach(function (n) {
+        assert(f[n] !== undefined, n + ' in the archive: ' + Object.keys(f));
+    });
+    assert(!Object.keys(f).some(function (n) { return /tmp|^kept-\.|^journal\.log/.test(n); }), 'no temporary or older file: ' + Object.keys(f));
+    assert(/aapd\[812\]: phone <DEVICE> gone/.test(f['kept-journal-20261114T195000Z-shutdown.log']), f['kept-journal-20261114T195000Z-shutdown.log']);
+    Object.keys(f).forEach(function (n) {
+        IDS.forEach(function (x) { assert(f[n].indexOf(x) < 0, n + ' holds ' + x + ':\n' + f[n]); });
+    });
+    assert(/ cpu=carplay\/812:142\.0\/0\.8\[815:31\.0\/0\.2\] aapd\/-\n$/.test(f['samples.log']), f['samples.log']);
+    assert(/# session carplay: p2p-wfd0-0 \(3 sockets\)/.test(f['samples.log.1']), f['samples.log.1']);
+    var pr = f['processes.txt'].split('\n');
+    assert(pr[0] === 'load 10.00 11.00 12.00 3/900 5000' && pr.indexOf('SwapFree:   5 kB') > 0 && !/Buffers|kworker/.test(f['processes.txt']) &&
+        /^CPU over 0\.\d s, 100% is one CPU$/m.test(f['processes.txt']), f['processes.txt']);
+    assert(/^ +0\.0 +200\.0 +2\.0 +7 S +0 +301 natp: \/usr\/bin\/natp$/.test(pr[pr.length - 3]) &&
+        /^ +0\.0 +100\.0 +2\.0 +7 S +12210 +300 my_app: \/usr\/bin\/node app\.js --token=<\w+>$/.test(pr[pr.length - 2]), f['processes.txt']);
+    var pl = JSON.parse(f['patchd-logs.json']);
+    assert(pl.ev === 'logs' && pl.dlt.state === 'receiving' && /CarPlay session with <DEVICE> \(<MAC-[0-9a-f]{6}>\)/.test(pl.carplay[0].msg), f['patchd-logs.json']);
+    assert(/^2026-11-14 19:40:00\.000 -- boot 5e5e5e5e\n2026-11-14 20:59:00\.500 -- boot 99ffee00\n2026-11-14 21:04:59\.900 waze-on-cluster: W INCIDENT peer <MAC-[0-9a-f]{6}> gone\n2026-11-14 21:05:00\.100 cluster-render: W INCIDENT map lost for <VIN>\n\S+ \S+ -- this export\n$/m
+        .test(f['incidents.txt'].split('\n').slice(1).join('\n')), f['incidents.txt']);
+    assert(f['left-out.txt'] === undefined, 'nothing left out: ' + f['left-out.txt']);
+    console.log('ok   the export: patchd\'s diagnostics, incidents.txt, every file scrubbed (' + r.ms + ' ms)');
+
+    /* patchd that never answers: the export goes on after PATCHD_MS (and
+     * kombi-net.txt after KOMBI_MS); no patchd at all: said so */
+    srv = serve('hang');
+    try { r = run({ WOC_KOMBI_MS: '1000' }); } finally { srv.kill(); }
+    assert(/did not answer in 3000 ms/.test(r.files['patchd-logs.json']) && r.ms < 3000 + 1000 + 8000, r.ms + ' ms');
+    assert(/^\(patchd did not answer in 1000 ms\)/.test(r.files['kombi-net.txt']), r.files['kombi-net.txt']);
+    try { fs.unlinkSync(sock); } catch (e) { /* none */ }
+    r = run();
+    assert(/"error":"patchd: (ENOENT|ECONNREFUSED)"/.test(r.files['patchd-logs.json']), r.files['patchd-logs.json']);
+    console.log('ok   patchd silent or absent: the export goes on, patchd-logs.json says why');
+
+    /* the scrub out of time: what it did not write is left out, never sent unscrubbed */
+    r = run({ WOC_SCRUB_MS: '1' });
+    assert(/^-- left out of the archive, not scrubbed\n/.test(r.files['left-out.txt'] || ''), JSON.stringify(Object.keys(r.files)));
+    Object.keys(r.files).forEach(function (n) { IDS.forEach(function (x) { assert(r.files[n].indexOf(x) < 0, n + ' holds ' + x); }); });
+    /* no scrubber beside the script: nothing but the note */
+    var bare = path.join(dir, 'bare');
+    fs.mkdirSync(bare);
+    fs.copyFileSync(SCRIPT, path.join(bare, 'collect-logs.sh'));
+    var out = path.join(dir, 'out-bare');
+    fs.mkdirSync(out);
+    var archive = cp.execFileSync('sh', [path.join(bare, 'collect-logs.sh'), '-o', out], { env: Object.assign({}, ENV, { WOC_LOGS_ROOT: R }), encoding: 'utf8' }).trim();
+    var listing = cp.execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).trim().split('\n').map(function (l) { return l.replace(/^[^/]*\/?/, ''); }).filter(Boolean);
+    assert.deepStrictEqual(listing, ['left-out.txt'], listing.join(' '));
+    console.log('ok   a scrub out of time or missing: the archive holds only what was scrubbed, and says what is left out');
+}
+
+/* kombi-net.txt (logs_extra.js kombiNet), collected when Save logs runs: the
+ * ping, strongSwan's associations and journal, the kernel's IPsec counters,
+ * the sockets to the cluster and vsomeipd's lines, from stand-ins that record
+ * their arguments; SPIs, long hex and hex dumps left out; a tool that hangs
+ * killed after its time; a missing tool said in every section; a long
+ * vsomeipd journal read; not part of the snapshot taken when the Logs page
+ * opens. Save logs not run by root asks patchd for it and writes patchd's
+ * answer, scrubbed, into its folder; no patchd: said so. */
+function kombiNet() {
+    function kombi(env) {
+        return cp.execFileSync(process.execPath, ['-e', 'require(process.argv[1]).kombiNet(function (t) { process.stdout.write(t); })',
+            path.join(CUR, 'logs_extra.js')], { env: env, encoding: 'utf8' });
+    }
+    var nb = path.join(dir, 'bin-net'), args = path.join(dir, 'net-args');
+    fs.mkdirSync(nb);
+    function tool(name, body) {
+        var f = path.join(nb, name);
+        fs.writeFileSync(f, '#!/bin/sh\nprintf "' + name + ' %s\\n" "$*" >> ' + args + '\n' + body + '\n', { mode: 0o755 });
+        return f;
+    }
+    var NET = {
+        WOC_PING: tool('ping', 'echo "3 packets transmitted, 0 packets received, 100% packet loss"; exit 1'),
+        WOC_STROKE: tool('stroke', 'echo "kombi[3]: ESTABLISHED 4 minutes ago, SPIs: 1234567890abcdef_i* fedcba0987654321_r"\n' +
+            'echo "kombi{4}:  INSTALLED, TRANSPORT, reqid 1, AH SPIs: c2a7a4b2_i c6b9f9b1_o"\n' +
+            'echo "kombi{4}:   AES_CMAC_96, 812345 bytes_i (5021 pkts, 1s ago), 0 bytes_o, rekeying in 39 minutes"\n' +
+            'echo "   0: 1A 2B 3C 4D 5E 6F 70 81"\necho "key 0x00112233445566778899aabbccddeeff"'),
+        WOC_NETSTAT: tool('netstat', 'echo "tcp        0 194560 160.48.199.99:41022 160.48.199.96:32505 ESTABLISHED"\n' +
+            'echo "tcp        0      0 127.0.0.1:34724     127.0.0.1:4243      TIME_WAIT"'),
+        WOC_JOURNALCTL: tool('journalctl', 'case " $* " in *" -u vsomeipd "*) echo "Dec 03 vsomeipd[159]: ON_UNAVAILABLE(1234): [b05f.0001:1.0]"; ' +
+            'echo "Dec 03 vsomeipd[159]: unrelated line";; *) echo "Dec 03 charon[701]: CHILD_SA kombi{4} established with SPIs c2a7a4b2_i c6b9f9b1_o"; ' +
+            'echo "Dec 03 charon[701]: 04[IKE]    0: 9A 8B 7C 6D 5E 4F 30 21"; echo "Dec 03 charon[701]: received DELETE for AH CHILD_SA with SPI 0xd3b8a1f7";; esac'),
+        WOC_KOMBI_ADDR: '160.48.199.96'
+    };
+    mk('proc/net/xfrm_stat', 'XfrmInNoStates          \t7\nXfrmOutNoStates         \t0\n');
+    var nd = path.join(dir, 'net-snap');
+    fs.mkdirSync(nd);
+    cp.execFileSync(process.execPath, [path.join(CUR, 'logs_extra.js'), 'snapshot', nd], { env: Object.assign({}, XENV, NET) });
+    assert(!fs.existsSync(path.join(nd, 'kombi-net.txt')) && !fs.existsSync(args), 'the snapshot ran the network tools');
+    var k = kombi(Object.assign({}, XENV, NET));
+    var called = fs.readFileSync(args, 'utf8').split('\n').filter(Boolean);
+    assert.deepStrictEqual(called, ['stroke statusall',
+        'journalctl -b -q -o short-precise --no-pager -n 60 -u strongswan -u ipseccontroller', 'netstat -tun',
+        'journalctl -b -q -o short-precise --no-pager -n 3000 -u vsomeipd', 'ping -c 2 -w 2 160.48.199.96'], called.join(' | '));
+    assert(/\n-- ping 160\.48\.199\.96 .*\n3 packets transmitted, 0 packets received.*\n\(exit 1\)\n?$/.test(k), k);
+    assert(/ESTABLISHED 4 minutes ago, SPIs: <spi> <spi>/.test(k) && /AH SPIs: <spi> <spi>/.test(k) && /812345 bytes_i/.test(k), k);
+    assert(/established with SPIs <spi> <spi>/.test(k) && /AH CHILD_SA with SPI <spi>/.test(k), k);
+    assert(/XfrmInNoStates +\t7/.test(k), k);
+    assert(/160\.48\.199\.96:32505 ESTABLISHED/.test(k) && k.indexOf('127.0.0.1:4243') < 0, k);
+    assert(/ON_UNAVAILABLE\(1234\): \[b05f\.0001:1\.0\]/.test(k) && k.indexOf('unrelated line') < 0, k);
+    ['c2a7a4b2', 'd3b8a1f7', '1234567890abcdef', '1A 2B 3C 4D', '9A 8B 7C 6D', '00112233445566778899'].forEach(function (x) {
+        assert(k.indexOf(x) < 0, 'kombi-net.txt holds ' + x);
+    });
+    /* a tool that hangs: killed after WOC_NET_MS, the rest still read */
+    fs.writeFileSync(NET.WOC_PING, '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+    var t0 = Date.now();
+    var kh = kombi(Object.assign({}, XENV, NET, { WOC_NET_MS: '300' }));
+    assert(/\(killed after 300 ms\)/.test(kh) && /AH SPIs: <spi>/.test(kh) && Date.now() - t0 < 10000, kh);
+    fs.writeFileSync(NET.WOC_PING, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    /* no such tools: said so */
+    var kn = kombi(Object.assign({}, XENV,
+        { WOC_PING: '/nonexistent/ping', WOC_STROKE: '/nonexistent/stroke', WOC_NETSTAT: '/nonexistent/netstat', WOC_JOURNALCTL: '/nonexistent/journalctl' }));
+    ['ping', 'stroke', 'netstat', 'journalctl'].forEach(function (x) {
+        assert(kn.indexOf('(/nonexistent/' + x + ': ENOENT)') >= 0, x + ': ' + kn);
+    });
+    assert.strictEqual(kn.split('(/nonexistent/journalctl: ENOENT)').length, 3, kn);
+    /* vsomeipd's journal of 3000 long lines: its lines about services still found */
+    fs.writeFileSync(NET.WOC_JOURNALCTL, '#!/bin/sh\ncase " $* " in *" -u vsomeipd "*) i=0; pad=$(printf "%0200d" 0); ' +
+        'while [ $i -lt 3000 ]; do echo "Dec 03 vsomeipd[159]: line $i $pad"; i=$((i+1)); done; ' +
+        'echo "Dec 03 vsomeipd[159]: OFFER(1234): [b05f.0001:1.0]";; esac\n', { mode: 0o755 });
+    var kb = kombi(Object.assign({}, XENV, NET));
+    assert(/OFFER\(1234\): \[b05f\.0001:1\.0\]/.test(kb) && kb.indexOf('ENOBUFS') < 0, kb.slice(-600));
+    /* abort() while netstat (after a step done at once) runs: netstat killed,
+     * the callback told null */
+    var held = path.join(dir, 'held-netstat');
+    fs.writeFileSync(held, '#!/bin/sh\necho $$ > ' + held + '.pid\nexec sleep 30\n', { mode: 0o755 });
+    var ab = cp.execFileSync(process.execPath, ['-e', 'var a = require(process.argv[1]).kombiNet(function (t) { process.stdout.write(String(t)); });' +
+        ' var f = process.argv[2] + ".pid", fs = require("fs"), t = setInterval(function () { if (fs.existsSync(f) && fs.readFileSync(f, "utf8").trim()) {' +
+        ' clearInterval(t); a(); setTimeout(function () { var pid = Number(fs.readFileSync(f, "utf8")), on = true;' +
+        ' try { process.kill(pid, 0); } catch (e) { on = false; } process.stdout.write(on ? " running" : " gone"); process.exit(0); }, 300); } }, 20);',
+        path.join(CUR, 'logs_extra.js'), held], { env: Object.assign({}, XENV, NET, { WOC_NETSTAT: held }), encoding: 'utf8', timeout: 10000 });
+    assert.strictEqual(ab, 'null gone', 'abort while netstat runs: ' + ab);
+    /* Save logs not run by root: patchd's answer into the folder, scrubbed;
+     * no patchd: said so */
+    var fake = path.join(dir, 'fake-patchd.sock'), served = path.join(dir, 'fake-patchd.js');
+    fs.writeFileSync(served, 'var net = require("net"); var s = net.createServer(function (c) { c.on("data", function (d) {' +
+        ' if (JSON.parse(String(d)).cmd === "kombi-net") { c.end(JSON.stringify({ ev: "kombi-net", text: "-- ping\\nVIN WBA5U91060FJ48225 seen\\n" }) + "\\n"); } }); });' +
+        ' s.listen(process.argv[2], function () { process.stdout.write("up\\n"); }); setTimeout(function () { s.close(); }, 20000).unref();');
+    var srv = cp.spawn(process.execPath, [served, fake], { stdio: ['ignore', 'pipe', 'inherit'] });
+    var waited = Date.now();
+    while (!fs.existsSync(fake) && Date.now() - waited < 5000) cp.execFileSync('sleep', ['0.05']);
+    var fd = path.join(dir, 'net-from-patchd');
+    fs.mkdirSync(fd);
+    cp.execFileSync(process.execPath, [path.join(CUR, 'logs_extra.js'), 'kombi-net', fd], { env: Object.assign({}, XENV, { WOC_PATCH_LOGS_SOCK: fake }) });
+    srv.kill();
+    var kf = fs.readFileSync(path.join(fd, 'kombi-net.txt'), 'utf8');
+    assert(/^-- ping\n/.test(kf) && kf.indexOf('WBA5U91060FJ48225') < 0 && /<VIN>/.test(kf), kf);
+    var fd2 = path.join(dir, 'net-no-patchd');
+    fs.mkdirSync(fd2);
+    cp.execFileSync(process.execPath, [path.join(CUR, 'logs_extra.js'), 'kombi-net', fd2], { env: Object.assign({}, XENV, { WOC_PATCH_LOGS_SOCK: path.join(dir, 'none.sock') }) });
+    assert(/^\(patchd: (ENOENT|ECONNREFUSED)\)/.test(fs.readFileSync(path.join(fd2, 'kombi-net.txt'), 'utf8')));
+    console.log('ok   kombi-net.txt: ping, IPsec associations and journal, IPsec counters, sockets to the cluster, vsomeipd\'s lines; ' +
+        'fixed arguments, SPIs, keys and hex dumps left out, a hanging tool killed, a missing one said, a long journal read; ' +
+        'not in the snapshot; from patchd at Save, scrubbed; no patchd said; a stopped collection kills its command');
+}
+
+/* The scrub's order: the samples last, newest first, so a scrub out of time
+ * leaves out the oldest samples before anything else; 3 MiB of samples
+ * scrubbed within the budget. */
+(function () {
+    assert.deepStrictEqual(lx.scrubOrder(['samples.log.2', 'wifi.txt', 'samples.log', 'kept-journal.log', 'samples.log.10', 'samples.log.1']),
+        ['kept-journal.log', 'wifi.txt', 'samples.log', 'samples.log.1', 'samples.log.2', 'samples.log.10']);
+    var from = path.join(dir, 'scrub-from'), to = path.join(dir, 'scrub-to');
+    fs.mkdirSync(from); fs.mkdirSync(to);
+    var line = '2026-11-14T21:00:02.000Z dt=1000 took=300 rtp=188416/140/30 max=14234 wait=3 lost=0 bad=0 drop=0 pic=30/0 over=1001 ' +
+        'net=p2p-wfd0-0:215040/12288 cpu=carplay/812:142.0/0.8[815:31.0/0.2 816:2.1/0.4 817:9.9/1.0] aapd/- woc-journal/9:1.0/0.1\n';
+    var body = new Array(Math.ceil(512 * 1024 / line.length) + 1).join(line);
+    ['samples.log', 'samples.log.1', 'samples.log.2', 'samples.log.3', 'samples.log.4', 'samples.log.5'].forEach(function (n) { fs.writeFileSync(path.join(from, n), body); });
+    fs.writeFileSync(path.join(from, 'wifi.txt'), 'wifi\n');
+    var t0 = Date.now();
+    lx.scrubDir(from, to, 60000);
+    var ms = Date.now() - t0;
+    assert(fs.existsSync(path.join(to, 'samples.log.5')) && !fs.existsSync(path.join(to, 'left-out.txt')), 'all scrubbed');
+    console.log('ok   the scrub: the samples last, newest first; 3 MiB of samples scrubbed in ' + ms + ' ms on this host');
+})();
+
+try { fs.rmSync ? fs.rmSync(dir, { recursive: true, force: true }) : null; } catch (e) { /* left in tmp */ }
