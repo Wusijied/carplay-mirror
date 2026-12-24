@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Robert Nisipeanu
+[Unit]
+Description=waze-on-cluster boot check: arm the Android Auto patch in memory for aapd's start, or leave aapd stock if the patch keeps the head unit from starting
+RequiresMountsFor=/var/opt
+# The firmware's Runtime Variant Provider (runvariantp.service, before
+# basic.target) publishes the cluster coding (/run/variant/kombi) that the
+# step compares an enabled plan with and a plan still to make reads. With
+# either and the coding not published yet the step waits for it, up to 5 s
+# (recovery.js BOOT_CODING_WAIT_MS); otherwise it does not wait.
+After=local-fs.target runvariantp.service
+# aapd.service (WantedBy=late.target, after multi-user.target) starts only
+# once this has finished, failed or timed out; it does not require it.
+Before=aapd.service
+
+[Service]
+# As waze-on-cluster-boot.service does for carplay (PATCH.md "Boot
+# recovery"): it records a boot that starts aapd armed and arms that start,
+# or at the threshold leaves it stock. A patch an earlier release wrote to
+# aapd or aapd.conf is put back before aapd starts: / is remounted
+# read-write only to write the verified originals, then read-only again.
+Type=oneshot
+RemainAfterExit=yes
+# The step is native (woc-recovery boot aapd): it counts, arms, and at the
+# threshold turns the patch in memory off; a boot that needs more it hands
+# to recovery.js. Where current/ holds no woc-recovery that runs and knows
+# the step (--check boot; a rollback to an earlier release keeps this unit),
+# the unit runs recovery.js's own step.
+# The layouts folder aapd writes its session file into (PATCH.md "Android
+# Auto's cluster map layouts"), there before aapd starts.
+ExecStartPre=-/bin/sh -c 'd=/run/waze-on-cluster/layouts; mkdir -p "$$d" && chown hmi_5000:video "$$d" && chmod 2775 "$$d"'
+ExecStart=-/bin/sh -c 'd=/var/opt/waze-on-cluster/current; [ "$$("$$d/woc-recovery" --check boot 2>/dev/null)" = boot ] && exec "$$d/woc-recovery" boot aapd; exec /usr/bin/node "$$d/recovery.js" boot aapd'
+# The step exits by 66 s whatever hangs (recovery.js BOOT_EXIT_MS), inside
+# the start timeout. A stop mid-restore lets it finish, inside the stop
+# timeout, so / is not left writable; KillMode=mixed signals only the step,
+# not its mount children.
+TimeoutStartSec=75
+TimeoutStopSec=75
+KillMode=mixed
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
