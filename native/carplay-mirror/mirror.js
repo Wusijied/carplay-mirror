@@ -70,7 +70,30 @@ function mkdirp(dir) {
 }
 function configDefaults() {
     return { enabled: true, target: 'map', mode: 'crop', sidebar: 'crop', sidebarWidth: 140,
-        hud: 'on', hudSize: 160, hudX: 0, hudY: -10, brightness: 100, hudBrightness: 100 };
+        hud: 'on', hudSize: 160, hudX: 0, hudY: -10, brightness: 100, hudBrightness: 100,
+        clusterSource: 'mirror', hudSource: 'mirror' };
+}
+/* 0.4.18 background map arbitration. The CarPlay second-screen map stream
+ * is produced by Maps on Cluster (waze-on-cluster tool): it patches the
+ * carplay program so the phone sends the cluster map stream, decodes it
+ * and draws the SAME cluster-render 'map' target (and optionally 'hud'),
+ * writing the same status file. We cannot produce that stream ourselves
+ * (capture only sees the foreground centre screen), so coexistence is
+ * arbitration: per surface the user picks mirror or background map
+ * (clusterSource/hudSource); a mirror surface also yields automatically
+ * while CarPlay is in the background, so the background map shows then.
+ * Yielding means dropping our producer layer entirely (a hidden hosted
+ * layer could still win the host slot) and, for the cluster, not writing
+ * the shared status file while yielded. */
+function desiredSources(cfg, front) {
+    cfg = cleanConfig(cfg);
+    return {
+        cluster: !!(cfg.enabled && front && cfg.clusterSource !== 'bgmap'),
+        hud: !!(cfg.enabled && front && cfg.hud !== 'off' && cfg.hudSource !== 'bgmap')
+    };
+}
+function bgMapPresent() {
+    try { return fs.existsSync('/var/opt/waze-on-cluster/current'); } catch (e) { return false; }
 }
 function cleanConfig(c) {
     var d = configDefaults(), o = {};
@@ -86,6 +109,8 @@ function cleanConfig(c) {
     o.hudY = Math.max(-150, Math.min(150, parseInt(c.hudY, 10) || (c.hudY === 0 || c.hudY === '0' ? 0 : d.hudY)));
     o.brightness = Math.max(50, Math.min(150, parseInt(c.brightness, 10) || 100));
     o.hudBrightness = Math.max(50, Math.min(150, parseInt(c.hudBrightness, 10) || 100));
+    o.clusterSource = c.clusterSource === 'bgmap' ? 'bgmap' : 'mirror';
+    o.hudSource = c.hudSource === 'bgmap' ? 'bgmap' : 'mirror';
     return o;
 }
 function loadConfig() {
@@ -797,10 +822,11 @@ function main() {
         console.log(line);
         try { mkdirp('/dev/shm/carplay-mirror'); fs.appendFileSync('/dev/shm/carplay-mirror/mirror.log', line + '\n'); } catch (e) {}
     }
-    if (fs.existsSync('/var/opt/waze-on-cluster/current') || fs.existsSync('/var/opt/carplay-map/current')) {
-        // Stay alive so the settings app can report the conflict instead of
-        // a bare "not running"; mirror stays off until the conflict is gone.
-        toolError = 'conflict: waze-on-cluster/carplay-map installed (same cluster slot)';
+    if (fs.existsSync('/var/opt/carplay-map/current')) {
+        // carplay-map is another capture producer on the same slot: still a
+        // hard conflict. waze-on-cluster (Maps on Cluster, background map
+        // stream) coexists since 0.4.18 via source arbitration.
+        toolError = 'conflict: carplay-map installed (same cluster slot)';
         enabled = false;
         log('refused: ' + toolError + '. Uninstall it first, then restart.');
     }
@@ -855,10 +881,24 @@ function main() {
         if (!gate.ok) return Date.now() - toolStartAt > 10000;
         return Date.now() - Math.max(gate.lastAt, toolStartAt) > 25000;
     }
-    var gate = startGate(log, function (front) { log('screenOwner -> ' + (front ? 'PROJECTED (mirror)' : 'NATIVE (hide)')); if (!front) { hosted = false; } fallbackFront = false; frontState = null; writeStatus(); });
+    var clusterSource = cfg.clusterSource, hudSource = cfg.hudSource;
+    var mapActive = false, hudActive = false; // our producer layer should exist (mirror owns the surface)
+    function reconcile(reason) {
+        var d = desiredSources(currentConfig(), effFront());
+        if (d.cluster === mapActive && d.hud === hudActive) { writeStatus(); return; }
+        mapActive = d.cluster; hudActive = d.hud;
+        log('source arbitration (' + reason + '): cluster=' + (mapActive ? 'mirror' : clusterSource === 'bgmap' ? 'bgmap' : 'bgmap(fallback)') +
+            ' hud=' + (hudActive ? 'mirror' : hudSource === 'bgmap' ? 'bgmap' : 'bgmap(fallback)') +
+            ' bgMapTool=' + (bgMapPresent() ? 'present' : 'absent'));
+        if (!mapActive) hosted = false;
+        try { buildLayers(); } catch (e) { log('reconcile build failed: ' + e.message); }
+        writeStatus();
+    }
+    var gate = startGate(log, function (front) { log('screenOwner -> ' + (front ? 'PROJECTED (mirror)' : 'NATIVE (background map)')); if (!front) { hosted = false; } fallbackFront = false; frontState = null; reconcile('gate'); });
     function writeStatus() {
 mkdirp(path.dirname(STATUS_PATH));
-        var showing = enabled && effFront() && target === 'map'; // showing never waits for hosted: theme opens hole on showing+hosted, hosted lands via host event; gating showing on hosted would deadlock
+        if (bgMapPresent() && !mapActive) return; // yielded: status file belongs to waze-on-cluster, theme hole follows the background map
+        var showing = mapActive && target === 'map'; // showing never waits for hosted: theme opens hole on showing+hosted, hosted lands via host event; gating showing on hosted would deadlock
         try { fs.writeFileSync(STATUS_PATH, JSON.stringify(statusObject(showing, target, hosted && showing))); diag.statusAt = Date.now(); } catch (e) {}
     }
     setInterval(writeStatus, 1000);
@@ -869,7 +909,7 @@ mkdirp(path.dirname(STATUS_PATH));
      * app is not running at all, no host exists: the slot still shows in the
      * stock central Map view (slot placed by cluster-render). */
     setInterval(function () {
-        if (!cr || !enabled || !effFront() || target !== 'map' || hosted) return;
+        if (!cr || !mapActive || target !== 'map' || hosted) return;
         var now = Date.now();
         if (now - lastHostRetry < 30000) return;
         if (!hostedSince) { hostedSince = now; return; }
@@ -898,7 +938,7 @@ mkdirp(path.dirname(STATUS_PATH));
         layers = []; atlases = [];
         hosted = false; hostedSince = 0; // stale hosted from a dropped layer must not claim the new layer is in the theme window
         }
-        var geos = keepMap ? [] : geometry(mode, target, sidebar);
+        var geos = (keepMap || !mapActive) ? [] : geometry(mode, target, sidebar); // yielded cluster: no producer layer at all, background map owns the slot
         geos.forEach(function (geo) {
             var vs = layerVideoSize(geo, ladderIdx, target, mode);
             // map: layer is ALWAYS the full slot at target origin (0,0,1088x480) so theme
@@ -914,7 +954,7 @@ mkdirp(path.dirname(STATUS_PATH));
         });
         if (!keepMap) shown = null;
         if (hudLayer && !keepHud) { if (!/error|dead|gone/.test(diag.layerStates[hudLayer.ref] || '')) { try { cr.drop(hudLayer.ref); } catch (e) {} } hudLayer = null; }
-        if (!keepHud && hudCfg.on && !hudDisabled) {
+        if (!keepHud && hudActive && hudCfg.on && !hudDisabled) { // yielded HUD: no layer, background map HUD (if enabled there) owns it
             var hl = HUD_LADDER[hudIdx];
             hudLayer = { ref: cr.video({ target: 'hud', x: HUD_WIN.x, y: HUD_WIN.y, w: HUD_WIN.w, h: HUD_WIN.h, vw: hl[0], vh: hl[1], fps: hl[2] }), vw: hl[0], vh: hl[1], fps: hl[2] };
             hudShown = null;
@@ -973,7 +1013,8 @@ mkdirp(path.dirname(STATUS_PATH));
             sidebar: sidebar.crop ? 'crop' : 'keep', sidebarWidth: sidebar.width,
             hud: !hudCfg.on ? 'off' : (hudCfg.auto ? 'auto' : 'on'),
             hudSize: hudCfg.sizePct, hudX: hudCfg.dx, hudY: hudCfg.dy,
-            brightness: brightness, hudBrightness: hudBrightness };
+            brightness: brightness, hudBrightness: hudBrightness,
+            clusterSource: clusterSource, hudSource: hudSource };
     }
     function applyConfig(c) {
         var next = cleanConfig(c);
@@ -981,7 +1022,7 @@ mkdirp(path.dirname(STATUS_PATH));
         var prev = cleanConfig(currentConfig());
         cfg = next;
         brightness = cfg.brightness; hudBrightness = cfg.hudBrightness; hudCfg.brightness = hudBrightness;
-        var onlyBrightness = ['enabled','target','mode','sidebar','sidebarWidth','hud','hudSize','hudX','hudY'].every(function (k) { return prev[k] === next[k]; });
+        var onlyBrightness = ['enabled','target','mode','sidebar','sidebarWidth','hud','hudSize','hudX','hudY','clusterSource','hudSource'].every(function (k) { return prev[k] === next[k]; });
         if (onlyBrightness) { saveConfig(cfg); return; } // gain applies next frame, no layer rebuild
         enabled = cfg.enabled; target = cfg.target; mode = cfg.mode; ladderIdx = 0;
         sidebar = { crop: cfg.sidebar !== 'keep', width: cfg.sidebarWidth };
@@ -989,7 +1030,9 @@ mkdirp(path.dirname(STATUS_PATH));
         if (hudCfg.on) { hudDisabled = false; hudErrors = 0; }
         hudCfg.sizePct = cfg.hudSize; hudCfg.dx = cfg.hudX; hudCfg.dy = cfg.hudY;
         hudCfg.sidebarCrop = sidebar.crop; hudCfg.sidebarWidth = sidebar.width;
+        clusterSource = cfg.clusterSource; hudSource = cfg.hudSource;
         saveConfig(cfg);
+        var d = desiredSources(cfg, effFront()); mapActive = d.cluster; hudActive = d.hud;
         buildLayers();
     }
     /* control socket: {"cmd":"enable"|"disable"|"mode:contain"|"mode:crop"|"target:map"|"target:panel"|"status"} */
@@ -1009,6 +1052,8 @@ mkdirp(path.dirname(STATUS_PATH));
                 else if (m.cmd === 'disable') { enabled = false; writeStatus(); }
                 else if (m.cmd === 'mode:contain' || m.cmd === 'mode:crop') { mode = m.cmd.slice(5); ladderIdx = 0; buildLayers(); }
                 else if (m.cmd === 'target:map' || m.cmd === 'target:panel') { target = m.cmd.slice(7); ladderIdx = 0; buildLayers(); }
+                else if (m.cmd === 'cluster:mirror' || m.cmd === 'cluster:bgmap') { clusterSource = m.cmd.slice(8); reconcile('ctl'); }
+                else if (m.cmd === 'hudsource:mirror' || m.cmd === 'hudsource:bgmap') { hudSource = m.cmd.slice(10); reconcile('ctl'); }
                 else if (m.cmd.indexOf('brightness:') === 0) { brightness = Math.max(50, Math.min(150, parseInt(m.cmd.split(':')[1], 10) || 100)); }
                 else if (m.cmd.indexOf('hudbrightness:') === 0) { hudBrightness = Math.max(50, Math.min(150, parseInt(m.cmd.split(':')[1], 10) || 100)); hudCfg.brightness = hudBrightness; }
                 else if (m.cmd.indexOf('sidebar:') === 0) {
@@ -1035,7 +1080,7 @@ mkdirp(path.dirname(STATUS_PATH));
                 }
                 if (m.cmd !== 'status' && m.cmd !== 'config') saveConfig(currentConfig());
                 var statusSummary = null; try { statusSummary = JSON.parse(fs.readFileSync(STATUS_PATH, 'utf8')); } catch (e) {}
-                sock.write(JSON.stringify({ version: '0.4.17', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, vw: hudLayer ? hudLayer.vw : 0, vh: hudLayer ? hudLayer.vh : 0, fps: hudLayer ? hudLayer.fps : 0, brightness: hudBrightness }, brightness: brightness }) + '\n');
+                sock.write(JSON.stringify({ version: '0.4.18', diag: { mapFrames: diag.mapFrames, hudFrames: diag.hudFrames, rebuilds: diag.rebuilds, hostLayers: !!(cr && cr.hostLayers), backend: cr ? cr.backend : null, layerStates: diag.layerStates, refused: diag.refused, refusedCount: diag.refusedCount, hostEvent: diag.hostEvent, statusFile: statusSummary, statusAt: diag.statusAt, lastFrameAt: diag.lastFrameAt, gateEvents: gate.events, gateRaw: gate.raw, gateOk: gate.ok, fallbackFront: fallbackFront, frontSource: frontSource(), fallbackArmed: fallbackArmed(), want: !!(hosted || diag.hostEvent) }, error: toolError, enabled: enabled, mode: mode, target: target, sidebar: sidebar, front: effFront(), gateFront: gate.front, hosted: hosted, ladder: ladderIdx, config: currentConfig(), hud: { on: hudCfg.on, auto: hudCfg.auto, disabled: hudDisabled, sizePct: hudCfg.sizePct, dx: hudCfg.dx, dy: hudCfg.dy, black: hudCfg.black, ladder: hudIdx, vw: hudLayer ? hudLayer.vw : 0, vh: hudLayer ? hudLayer.vh : 0, fps: hudLayer ? hudLayer.fps : 0, brightness: hudBrightness }, brightness: brightness, clusterSource: clusterSource, hudSource: hudSource, mapActive: mapActive, hudActive: hudActive, bgMapPresent: bgMapPresent() }) + '\n');
             });
         });
     }).listen(CTL_SOCK, function () {
@@ -1057,6 +1102,7 @@ mkdirp(path.dirname(STATUS_PATH));
         function next() { setTimeout(tick, Math.max(0, Math.round(1000 / fps) - (Date.now() - t0))); }
         if (!cr || !enabled || busy) { applyVisible(false); if (hudLayer && hudShown) { hudShown = false; cr.set(hudLayer.ref, { visible: false }); } setTimeout(tick, 300); return; }
         if (!effFront()) {
+            if (mapActive || hudActive) reconcile('background'); // drop mirror layers: background map takes cluster/HUD
             applyVisible(false); if (hudLayer && hudShown) { hudShown = false; cr.set(hudLayer.ref, { visible: false }); }
             // probe ~1/s, but only when fallback is armed (gate silent long):
             // a fresh gate NATIVE is trusted, native pages are never probed in
@@ -1070,7 +1116,7 @@ mkdirp(path.dirname(STATUS_PATH));
                         var pimg = { width: 1920, height: 720, bgr: true, data: fs.readFileSync(tmp) };
                         if (pimg.data.length >= 1920 * 720 * 4) {
                             frontState = frontGate(frontState, frontVerdict(pimg), Date.now());
-                            if (frontState.shown && !fallbackFront) { fallbackFront = true; log('gate fallback: strict CarPlay dock signature x4, mirroring (gate events=' + gate.events + ' raw=' + gate.raw + ')'); writeStatus(); }
+                            if (frontState.shown && !fallbackFront) { fallbackFront = true; log('gate fallback: strict CarPlay dock signature x4, mirroring (gate events=' + gate.events + ' raw=' + gate.raw + ')'); reconcile('fallback'); }
                         }
                     } catch (e) {}
                 }
@@ -1078,6 +1124,7 @@ mkdirp(path.dirname(STATUS_PATH));
             });
             return;
         }
+        if (!mapActive && !hudActive) { setTimeout(tick, 700); return; } // both surfaces on background map: nothing to capture
         busy = true;
         var env = Object.assign({}, process.env, { WAYLAND_DISPLAY: 'wayland-0', XDG_RUNTIME_DIR: '/run/wayland' });
         execFile('winston-grabber', ['-s', 'center', '-n', '1', tmp], { env: env, timeout: 6000 }, function (err) {
@@ -1097,7 +1144,7 @@ mkdirp(path.dirname(STATUS_PATH));
                     if (!frontState.shown) {
                         fallbackFront = false; hosted = false;
                         log('gate fallback: CarPlay signature lost, hiding');
-                        writeStatus(); applyVisible(false);
+                        reconcile('fallback-lost'); applyVisible(false);
                         if (hudLayer && hudShown) { hudShown = false; cr.set(hudLayer.ref, { visible: false }); }
                         setTimeout(tick, 300); return;
                     }
@@ -1141,4 +1188,4 @@ mkdirp(path.dirname(STATUS_PATH));
 }
 
 if (require.main === module) main();
-module.exports = { gateFront: gateFront, dockLikely: dockLikely, dockFeatures: dockFeatures, frontVerdict: frontVerdict, frontGate: frontGate, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, hudMapSrcRect: hudMapSrcRect, hudSrcRect: hudSrcRect, navLikely: navLikely, navVeto: navVeto, navFeatures: navFeatures, toMapAtlas: toMapAtlas, mapLayerRect: mapLayerRect, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, pickBudget: pickBudget, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };
+module.exports = { desiredSources: desiredSources, bgMapPresent: bgMapPresent, gateFront: gateFront, dockLikely: dockLikely, dockFeatures: dockFeatures, frontVerdict: frontVerdict, frontGate: frontGate, configDefaults: configDefaults, cleanConfig: cleanConfig, loadConfig: loadConfig, saveConfig: saveConfig, CONFIG_PATH: CONFIG_PATH, sidebarDefaults: sidebarDefaults, contentRect: contentRect, hudCropRect: hudCropRect, SIDEBAR_DEFAULT_W: SIDEBAR_DEFAULT_W, hudDefaults: hudDefaults, hudGeometry: hudGeometry, hudMapSrcRect: hudMapSrcRect, hudSrcRect: hudSrcRect, navLikely: navLikely, navVeto: navVeto, navFeatures: navFeatures, toMapAtlas: toMapAtlas, mapLayerRect: mapLayerRect, navGate: navGate, crushBlack: crushBlack, toHUDAtlas: toHUDAtlas, HUD_LADDER: HUD_LADDER, hudBytes: hudBytes, pickBudget: pickBudget, HUD_WIN: HUD_WIN, HUD_BMW: HUD_BMW, geometry: geometry, layerVideoSize: layerVideoSize, toYUVAtlas: toYUVAtlas, LADDER: LADDER, ladderBytes: ladderBytes, MAP_LADDER: MAP_LADDER, MAP_FILL_LADDER: MAP_FILL_LADDER, sharpenY: sharpenY, mapLadderBytes: mapLadderBytes, statusObject: statusObject, GEAR: GEAR, MAP_W: MAP_W, MAP_H: MAP_H, MAP_X: MAP_X, MAP_Y: MAP_Y, brightnessLuts: brightnessLuts, applyBrightness: applyBrightness };

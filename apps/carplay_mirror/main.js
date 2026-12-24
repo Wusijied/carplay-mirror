@@ -25,7 +25,9 @@ function configOf(settings) {
         hudX: settings.get('hudX') || 0,
         hudY: settings.get('hudY') === undefined || settings.get('hudY') === null ? -10 : settings.get('hudY'),
         brightness: settings.get('brightness') || 100,
-        hudBrightness: settings.get('hudBrightness') || 100
+        hudBrightness: settings.get('hudBrightness') || 100,
+        clusterSource: settings.get('clusterSource') === 'bgmap' ? 'bgmap' : 'mirror',
+        hudSource: settings.get('hudSource') === 'bgmap' ? 'bgmap' : 'mirror'
     };
 }
 
@@ -87,7 +89,9 @@ var ROWS = [
     { key: 'hudX', label: 'HUD 左右', step: 20, min: -100, max: 100, unit: 'px' },
     { key: 'hudY', label: 'HUD 上下', step: 20, min: -60, max: 60, unit: 'px' },
     { key: 'brightness', label: '仪表亮度', step: 10, min: 50, max: 150, unit: '%' },
-    { key: 'hudBrightness', label: 'HUD 亮度', step: 10, min: 50, max: 150, unit: '%' }
+    { key: 'hudBrightness', label: 'HUD 亮度', step: 10, min: 50, max: 150, unit: '%' },
+    { key: 'clusterSource', label: '仪表显示', opts: [['mirror', '镜像'], ['bgmap', '导航地图']] },
+    { key: 'hudSource', label: 'HUD 显示', opts: [['mirror', '镜像'], ['bgmap', '导航地图']] }
 ];
 
 function startSync(ctx) {
@@ -128,21 +132,24 @@ function Page(ctx, sync) {
         var st = sync.status;
         if (!st) {
             var conflict = false, installed = false;
-            try { conflict = fs.existsSync('/var/opt/waze-on-cluster/current') || fs.existsSync('/var/opt/carplay-map/current'); } catch (e) {}
+            try { conflict = fs.existsSync('/var/opt/carplay-map/current'); } catch (e) {} // waze-on-cluster coexists since 0.4.18 (background map arbitration)
             try { installed = fs.existsSync('/var/opt/carplay-mirror/current'); } catch (e) {}
-            if (conflict) return { t: '与 Waze 同用一窗：请关掉 waze-on-cluster', c: C.amber };
+            if (conflict) return { t: '与 Waze 同用一窗：请关掉 carplay-map', c: C.amber };
             if (!installed) return { t: '工具未安装：请安装 carplay-mirror 工具', c: C.amber };
             return { t: '工具未运行：请再启动', c: C.amber };
         }
         if (st.error) {
-            if (String(st.error).indexOf('conflict') === 0) return { t: '与 Waze 同用一窗：请关掉 waze-on-cluster', c: C.amber };
+            if (String(st.error).indexOf('conflict') === 0) return { t: '与 Waze 同用一窗：请关掉 carplay-map', c: C.amber };
             if (String(st.error).indexOf('cluster-render') === 0) return { t: '工具运行中 · cluster-render 未装', c: C.amber };
             return { t: '工具运行中 · 等待显示，请再启动', c: C.amber };
         }
         if (!st.enabled) return { t: '工具运行中 · 镜像已关闭', c: C.dim };
         var where = st.target === 'panel' ? '整屏仪表' : '仪表地图窗';
         var hud = st.hud && st.hud.on ? (st.hud.auto ? 'HUD 自动' : 'HUD 常显') : 'HUD 关';
-        return { t: '工具运行中 · ' + where + ' · ' + hud + (st.front ? ' · CarPlay 在前台，正在镜像' : ' · 等待 CarPlay'), c: st.front ? C.green : C.dim };
+        var src = '仪表' + (st.mapActive ? '镜像' : '导航地图') + ' · HUD ' + (st.hudActive ? '镜像' : '导航地图');
+        if (!st.bgMapPresent && (!st.mapActive || !st.hudActive))
+            return { t: '工具运行中 · ' + src + ' · 未安装地图应用（Maps on Cluster）', c: C.amber };
+        return { t: '工具运行中 · ' + where + ' · ' + hud + ' · ' + src + (st.front ? ' · CarPlay 在前台' : ' · 等待 CarPlay'), c: st.front ? C.green : C.dim };
     }
 
     function diagText() {
@@ -153,7 +160,7 @@ function Page(ctx, sync) {
         var t = '诊断：帧 ' + (d.mapFrames || 0) + ' · 前台 ' + (st.front ? '是' : '否') +
             ' · hosted ' + (st.hosted ? '是' : '否') + ' · host_layers ' + (d.hostLayers ? '是' : '否') +
             ' · status ' + sf;
-        var he = d.hostEvent; t += ' · v' + (st.version || '?') + '/0.4.17 shown=' + (he ? he.shown : '无') + (he && he.into ? ' host=' + he.x + ',' + he.y + ' ' + he.w + 'x' + he.h : '');
+        var he = d.hostEvent; t += ' · v' + (st.version || '?') + '/0.4.18 shown=' + (he ? he.shown : '无') + (he && he.into ? ' host=' + he.x + ',' + he.y + ' ' + he.w + 'x' + he.h : '');
         if (d.refused) t += ' · 拒绝 ' + d.refused;
         return t;
     }
@@ -186,7 +193,7 @@ function Page(ctx, sync) {
         drawText(cv, diagText2(), 48, 136, 16, C.dim);
         var hint = diagHint();
         if (hint) drawText(cv, hint, 900, 116, 16, C.amber);
-        var y = 148, rh = 35;
+        var y = 148, rh = 30; // 12 rows fit the 520 canvas
         ROWS.forEach(function (row, i) {
             var ry = y + i * rh;
             cv.roundRect(40, ry, W - 80, rh - 6, 10, C.card);

@@ -191,9 +191,41 @@
    ],
    "type": "number",
    "unit": "%"
+  },
+  {
+   "default": "mirror",
+   "key": "clusterSource",
+   "label": "仪表显示",
+   "options": [
+    [
+     "mirror",
+     "镜像（CarPlay 前台）"
+    ],
+    [
+     "bgmap",
+     "导航地图（Maps on Cluster）"
+    ]
+   ],
+   "type": "choice"
+  },
+  {
+   "default": "mirror",
+   "key": "hudSource",
+   "label": "HUD 显示",
+   "options": [
+    [
+     "mirror",
+     "镜像（CarPlay 前台）"
+    ],
+    [
+     "bgmap",
+     "导航地图（Maps on Cluster）"
+    ]
+   ],
+   "type": "choice"
   }
  ],
  "title": "CarPlay 镜像",
  "vendor": "custom",
- "version": "0.4.17"
+ "version": "0.4.18"
 }

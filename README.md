@@ -73,8 +73,10 @@ map 位置。页面文案仍写 Waze，是主题侧文案，实际显示的是�
   40–90 ms/帧（未实测），6fps 帧预算 166 ms 内。
 
 ## 安装（MGU Store 更新源）
-1. 先卸载 `waze-on-cluster` 与 `carplay-map`：同占 map 槽位与状态文件，
-   activate 会拒绝共存（镜像顶替它的位置进主题 map 窗）。
+1. 先卸载 `carplay-map`（另一个抓屏生产者，同占 map 槽位）。
+   `waze-on-cluster`（Maps on Cluster）0.4.18 起可共存：它提供后台
+   地图流，镜像按「仪表显示/HUD 显示」选项与之仲裁（见 0.4.18 节）；
+   想要后台地图就装它（工具+应用，打开应用确认 Patched）。
 2. 确认已装 `cluster-render`（本源依赖它，不随包分发）。
 3. 车机打开 MGU Store → Sources（软件源）→ 添加源，填 `Wusijied/carplay-mirror`，刷新列表。
 4. 安装两个组件：工具 `carplay-mirror`（CarPlay whole interface -> cluster）
@@ -82,6 +84,23 @@ map 位置。页面文案仍写 Waze，是主题侧文案，实际显示的是�
 5. 长按音量旋钮约 30 秒重启主机；在 Cluster Themes 设置里开启地图显示，
    切到带地图窗的主题（如 Sport Nav），连接 CarPlay，镜像应出现在 map 位置。
 6. 先按下方实车测试清单停车测试，确认警告灯可见后再低速试。
+
+## 0.4.18 后台地图 + 仪表/HUD 显示来源选项
+- 后台地图流不是抓屏能拿到的：CarPlay 第二屏地图流由 Maps on Cluster
+  （`waze-on-cluster` 工具）打补丁解锁、解码后画同一 map 目标。本工具
+  不产生该流，只做仲裁共存（不再拒绝与它同装）。
+- 设置新增「仪表显示」「HUD 显示」：镜像 / 导航地图（后台地图流），
+  两边可分别选。选镜像时 CarPlay 在前台显示镜像，切到后台（宝马
+  菜单/其他应用）自动让出图层与状态文件，后台地图接管；选导航地图
+  时该面常驻后台地图。让出是整层 drop（隐藏的 hosted 层可能仍占
+  主题窗），回来时重建。
+- 前提：车上装 Maps on Cluster（工具 `waze-on-cluster` + 应用，打开
+  确认 Patched）且导航应用发送第二屏流（高德/Waze/Google/Apple
+  Maps 等）；没装时选导航地图/切后台该面无画面，设置页顶部会提示
+  未安装地图应用。HUD 后台地图还需在 Maps on Cluster 应用里开启
+  HUD 地图。后台地图信息不如镜像全（转向卡/ETA/车道以该流为准）。
+- 未实车验证：两生产者 host 仲裁、状态文件让出时序、切前台/后台
+  重建闪烁需实车确认。
 
 ## 0.4.17 HUD 常显默认（用户：音乐播放界面也要显示）
 - HUD 默认模式自动 → **常显**：CarPlay 在前台就整幅投 HUD，导航/音乐/主页都显示，不做导航判定隐藏；切回宝马原生仍隐藏。设置页「HUD 模式」可选常显/自动（只导航）/关闭。

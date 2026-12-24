@@ -523,3 +523,19 @@ assert.ok(src16.indexOf('buildLayers({ hud: true })') >= 0, 'host retry keeps HU
 assert.ok(src16.indexOf('pendingBudget') >= 0 && src16.indexOf('20000 - (Date.now() - lastBudgetRebuildAt)') >= 0, 'budget rebuild coalesced 20s');
 assert.ok(src16.indexOf('captureFails >= 3') >= 0, 'single capture drop does not blank');
 console.log('0.4.16 anti-blink tests passed');
+
+// 0.4.18 background-map arbitration: per-surface source + background fallback
+assert.deepStrictEqual(m.desiredSources({}, true), { cluster: true, hud: true }, 'default mirror both, foreground');
+assert.deepStrictEqual(m.desiredSources({}, false), { cluster: false, hud: false }, 'background: both yield to background map');
+assert.deepStrictEqual(m.desiredSources({ clusterSource: 'bgmap' }, true), { cluster: false, hud: true }, 'cluster bgmap, HUD mirror');
+assert.deepStrictEqual(m.desiredSources({ hudSource: 'bgmap' }, true), { cluster: true, hud: false }, 'HUD bgmap, cluster mirror');
+assert.deepStrictEqual(m.desiredSources({ clusterSource: 'bgmap', hudSource: 'bgmap' }, true), { cluster: false, hud: false });
+assert.deepStrictEqual(m.desiredSources({ enabled: false }, true), { cluster: false, hud: false });
+assert.deepStrictEqual(m.desiredSources({ hud: 'off' }, true), { cluster: true, hud: false });
+assert.strictEqual(m.cleanConfig({ clusterSource: 'bogus' }).clusterSource, 'mirror');
+assert.strictEqual(m.cleanConfig({ hudSource: 'bgmap' }).hudSource, 'bgmap');
+assert.strictEqual(m.configDefaults().clusterSource, 'mirror');
+var src18 = require('fs').readFileSync(__dirname + '/../native/carplay-mirror/mirror.js', 'utf8');
+assert.ok(src18.indexOf("bgMapPresent() && !mapActive") >= 0, 'status file yielded to waze-on-cluster');
+assert.ok(src18.indexOf("fs.existsSync('/var/opt/waze-on-cluster/current') ||") < 0, 'waze coexistence no longer refused');
+console.log('0.4.18 background map arbitration tests passed');
